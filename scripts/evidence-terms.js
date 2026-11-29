@@ -113,3 +113,37 @@ export const PUBTYPE_FILTERS = {
   meta_analyses: '(meta-analysis[pt] OR systematic review[pt])',
   rcts:          'randomized controlled trial[pt]',
 };
+
+// ── Retrieval corpus: topic searches (docs/spec-study-selection.md, 4.1) ──────────────────────
+// Besides the supplement's main search term (topic "primary"), the ingest runs one search per
+// topic so the stored pool covers what users ask about, not just PubMed's top 20 for one query.
+// Each is combined with the supplement's SUBSTANCE_TERMS entry and INTAKE_FILTER.
+export const DEFAULT_TOPICS = {
+  performance: 'exercise[tiab] OR "athletic performance"[mh] OR "muscle strength"[mh] OR "body composition"[mh] OR athletes[tiab] OR training[tiab]',
+  safety:      '"adverse effects"[sh] OR safety[tiab] OR tolerability[tiab] OR "side effects"[tiab] OR toxicity[tiab]',
+  dosing:      'dose-response[tiab] OR "dose-response relationship, drug"[mh] OR dosage[tiab] OR pharmacokinetics[tiab] OR bioavailability[tiab]',
+};
+
+// Per-supplement extra topics: questions users ask that the main term and defaults miss.
+export const SUPPLEMENT_TOPIC_EXTRAS = {
+  'vitamin-d3':           { infections: '"respiratory tract infections"[mh] OR infection*[tiab] OR immune[tiab]', bone_muscle: 'fracture*[tiab] OR falls[tiab] OR "bone density"[mh] OR muscle[tiab]' },
+  'omega-3':              { cardiovascular: 'cardiovascular[tiab] OR triglyceride*[tiab]', brain_mood: 'depress*[tiab] OR cognit*[tiab]', joints_inflammation: 'inflammat*[tiab] OR joint*[tiab]' },
+  'fish-oil':             { cardiovascular: 'cardiovascular[tiab] OR triglyceride*[tiab]', brain_mood: 'depress*[tiab] OR cognit*[tiab]', joints_inflammation: 'inflammat*[tiab] OR joint*[tiab]' },
+  'iron':                 { deficiency_fatigue: 'anemia[tiab] OR anaemia[tiab] OR ferritin[tiab] OR fatigue[tiab]' },
+  'folate':               { homocysteine_mood: 'homocysteine[tiab] OR depress*[tiab] OR cognit*[tiab]' },
+  'myo-inositol':         { metabolic_hormonal: '"polycystic ovary syndrome"[mh] OR insulin[tiab] OR metabolic[tiab]', mood: 'anxiety[tiab] OR depress*[tiab] OR panic[tiab]' },
+  'creatine-monohydrate': { cognition: 'cognit*[tiab] OR memory[tiab] OR brain[tiab]', aging: 'older adults[tiab] OR sarcopenia[tiab] OR aging[tiab]' },
+  'caffeine':             { cognition_sleep: 'cognit*[tiab] OR alertness[tiab] OR sleep[tiab]' },
+  'ashwagandha':          { stress_sleep: 'stress[tiab] OR cortisol[tiab] OR anxiety[tiab] OR sleep[tiab]', testosterone: 'testosterone[tiab]' },
+  'melatonin':            { sleep_onset: '"sleep latency"[tiab] OR "sleep onset"[tiab] OR insomnia[tiab] OR "jet lag"[tiab]' },
+};
+
+// Intake filter for topic searches: broader than SUPPLEMENTATION_FILTER so caffeine/nitrate
+// "ingestion" trials count. Human studies only, except records from the last two years, which
+// are often not MeSH-indexed yet (the parser still tags animal-only records as 'animal').
+export const INTAKE_FILTER =
+  '(supplement*[tiab] OR intake[tiab] OR ingestion[tiab] OR "dietary supplements"[mh] OR "administration, oral"[mh])';
+export const CORPUS_FILTER =
+  `(humans[mh] OR ${new Date().getFullYear() - 1}:3000[dp]) AND english[la] AND 2000:3000[dp]`;
+export const STRONG_DESIGNS =
+  '(meta-analysis[pt] OR systematic review[pt] OR randomized controlled trial[pt])';

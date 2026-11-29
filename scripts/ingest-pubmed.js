@@ -6,14 +6,23 @@
  *   node scripts/ingest-pubmed.js
  *   node scripts/ingest-pubmed.js --slug creatine-monohydrate   # single supplement
  *   node scripts/ingest-pubmed.js --dry-run                     # fetch & log, no DB writes
- *   node scripts/ingest-pubmed.js --reclassify                  # re-derive study_type for every stored study
+ *   node scripts/ingest-pubmed.js --refresh                     # re-fetch every stored study: full abstract,
+ *                                                               # study_type, populations; re-embed changed text
+ *   (--reclassify is an alias of --refresh)
+ *
+ * Each supplement gets several topic searches (main term + DEFAULT_TOPICS + SUPPLEMENT_TOPIC_EXTRAS
+ * in evidence-terms.js), each run twice: strong designs (MA/SR/RCT) and any design.
+ * See docs/spec-study-selection.md. Set NCBI_API_KEY for 10 req/s instead of 3.
  */
 
 import { config } from 'dotenv';
 config({ path: '.env.local' });
 import { createClient } from '@supabase/supabase-js';
 import OpenAI from 'openai';
-import { SUBSTANCE_TERMS, SUPPLEMENTATION_FILTER, PUBTYPE_FILTERS } from './evidence-terms.js';
+import {
+  SUBSTANCE_TERMS, SUPPLEMENTATION_FILTER, PUBTYPE_FILTERS,
+  DEFAULT_TOPICS, SUPPLEMENT_TOPIC_EXTRAS, INTAKE_FILTER, CORPUS_FILTER, STRONG_DESIGNS,
+} from './evidence-terms.js';
 
 const SUPABASE_URL = process.env.SUPABASE_URL;
 const SUPABASE_SERVICE_ROLE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY;
@@ -132,17 +141,20 @@ const SUPPLEMENT_SEARCH_TERMS = {
   'lutein-zeaxanthin': 'lutein zeaxanthin supplementation',
 };
 
-const RESULTS_PER_SUPPLEMENT = 20; // abstracts fetched per supplement
-const EMBED_BATCH_SIZE = 20;       // OpenAI embedding batch size
+const STRONG_PER_TOPIC = 30;  // MA/SR/RCT results kept per topic search
+const OTHER_PER_TOPIC = 10;   // results of any design kept per topic search (mechanistic, observational)
+const EMBED_BATCH_SIZE = 20;  // OpenAI embedding batch size
+const FETCH_BATCH_SIZE = 200; // PMIDs per efetch call
 const NCBI_BASE = 'https://eutils.ncbi.nlm.nih.gov/entrez/eutils';
-const DELAY_MS = 350; // stay under NCBI's 3 req/sec unauthenticated limit
+const NCBI_KEY = process.env.NCBI_API_KEY ? `&api_key=${process.env.NCBI_API_KEY}` : '';
+const DELAY_MS = NCBI_KEY ? 110 : 350; // NCBI allows 10 req/s with a key, 3 without
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // ── NCBI helpers ──────────────────────────────────────────────────────────────
 
-async function searchPubMed(term, retmax = RESULTS_PER_SUPPLEMENT) {
-  const url = `${NCBI_BASE}/esearch.fcgi?db=pubmed&term=${encodeURIComponent(term)}&retmax=${retmax}&retmode=json&sort=relevance`;
+async function searchPubMed(term, retmax) {
+  const url = `${NCBI_BASE}/esearch.fcgi?db=pubmed&term=${encodeURIComponent(term)}&retmax=${retmax}&retmode=json&sort=relevance${NCBI_KEY}`;
   const res = await fetch(url);
   if (!res.ok) throw new Error(`PubMed search failed: ${res.status}`);
   const json = await res.json();
@@ -151,7 +163,7 @@ async function searchPubMed(term, retmax = RESULTS_PER_SUPPLEMENT) {
 
 async function fetchAbstracts(pmids) {
   if (!pmids.length) return [];
-  const url = `${NCBI_BASE}/efetch.fcgi?db=pubmed&id=${pmids.join(',')}&rettype=abstract&retmode=xml`;
+  const url = `${NCBI_BASE}/efetch.fcgi?db=pubmed&id=${pmids.join(',')}&rettype=abstract&retmode=xml${NCBI_KEY}`;
   const res = await fetch(url);
   if (!res.ok) throw new Error(`PubMed fetch failed: ${res.status}`);
   const xml = await res.text();
@@ -165,7 +177,7 @@ function parseAbstractsXml(xml) {
   for (const block of articleBlocks) {
     const pmid        = extractTag(block, 'PMID');
     const title       = extractTag(block, 'ArticleTitle');
-    const abstract    = extractTag(block, 'AbstractText');
+    const abstract    = extractAbstract(block);
     const yearMatch   = block.match(/<PubDate>[\s\S]*?<Year>(\d{4})<\/Year>/);
     const year        = yearMatch ? parseInt(yearMatch[1]) : null;
     const sampleMatch = block.match(/\bn\s*=\s*(\d+)/i) || abstract?.match(/(\d+)\s+(?:participants|subjects|patients)/i);
@@ -175,6 +187,7 @@ function parseAbstractsXml(xml) {
     const pubTypes    = [...block.matchAll(/<PublicationType[^>]*>([\s\S]*?)<\/PublicationType>/g)].map(m => m[1].toLowerCase());
     const meshTerms   = [...block.matchAll(/<DescriptorName[^>]*>([\s\S]*?)<\/DescriptorName>/g)].map(m => m[1].toLowerCase());
     const studyType   = classifyStudy(pubTypes, meshTerms, `${title || ''} ${abstract || ''}`);
+    const populations = classifyPopulations(meshTerms, stripXmlTags(title || ''));
 
     if (!pmid || !abstract) continue;
 
@@ -186,6 +199,7 @@ function parseAbstractsXml(xml) {
       sample_size:    sampleSize,
       funding_source: funding,
       study_type:     studyType,
+      populations,
     });
   }
   return articles;
@@ -194,6 +208,40 @@ function parseAbstractsXml(xml) {
 function extractTag(xml, tag) {
   const m = xml.match(new RegExp(`<${tag}[^>]*>([\\s\\S]*?)<\\/${tag}>`));
   return m ? m[1] : null;
+}
+
+// Structured abstracts (most RCTs and meta-analyses) split into several <AbstractText Label="…">
+// sections. Reading only the first kept just the Background and dropped Results/Conclusions,
+// which is where the effect sizes and doses are.
+function extractAbstract(block) {
+  const sections = [...block.matchAll(/<AbstractText([^>]*)>([\s\S]*?)<\/AbstractText>/g)]
+    .map(([, attrs, body]) => {
+      const label = attrs.match(/Label="([^"]+)"/)?.[1];
+      const text = stripXmlTags(body);
+      return label && text ? `${label.toUpperCase()}: ${text}` : text;
+    })
+    .filter(Boolean);
+  return sections.length ? sections.join(' ') : null;
+}
+
+// Population tags used to keep default deep dives on the general adult population
+// (docs/spec-study-selection.md, 4.2). MeSH first; the title fallback only applies to records
+// not yet indexed. Titles, not abstracts: abstracts often say "pregnant women were excluded".
+const PREGNANCY_MESH = ['pregnancy', 'pregnant people', 'lactation', 'breast feeding', 'prenatal care', 'prenatal exposure delayed effects'];
+const PEDIATRIC_MESH = ['infant', 'infant, newborn', 'child', 'child, preschool', 'adolescent'];
+const ADULT_MESH = ['adult', 'young adult', 'middle aged', 'aged', 'aged, 80 and over'];
+
+function classifyPopulations(meshTerms, title) {
+  const tags = [];
+  if (meshTerms.length) {
+    if (meshTerms.some(m => PREGNANCY_MESH.includes(m) || m.startsWith('pregnancy '))) tags.push('pregnancy');
+    if (meshTerms.some(m => PEDIATRIC_MESH.includes(m)) && !meshTerms.some(m => ADULT_MESH.includes(m))) tags.push('pediatric');
+    return tags;
+  }
+  const t = title.toLowerCase();
+  if (/\b(pregnan\w*|gestation\w*|prenatal|antenatal|lactating|breastfeeding)\b/.test(t)) tags.push('pregnancy');
+  if (/\b(child(ren)?|infants?|pediatric|paediatric|preschool\w*|toddlers?|neonat\w*)\b/.test(t)) tags.push('pediatric');
+  return tags;
 }
 
 function stripXmlTags(str) {
@@ -236,30 +284,10 @@ async function embedBatch(articles) {
   return res.data.map((d) => d.embedding);
 }
 
-// ── Upsert ────────────────────────────────────────────────────────────────────
-
-async function upsertStudies(rows) {
-  const { error } = await supabase
-    .from('studies')
-    .upsert(rows, { onConflict: 'pmid' });
-  if (error) throw error;
-}
-
-// Existing rows keyed by PMID, so a study found by several supplements' searches keeps all of
-// its tags (upserting `supplements: [slug]` used to overwrite them) and isn't re-embedded.
-async function fetchExisting(pmids) {
-  const { data, error } = await supabase
-    .from('studies')
-    .select('pmid, supplements')
-    .in('pmid', pmids);
-  if (error) throw error;
-  return new Map((data || []).map(r => [r.pmid, r.supplements || []]));
-}
-
 // ── Research base (PubMed counts) ─────────────────────────────────────────────
 
 async function countPubMed(term) {
-  const url = `${NCBI_BASE}/esearch.fcgi?db=pubmed&rettype=count&retmode=json&term=${encodeURIComponent(term)}`;
+  const url = `${NCBI_BASE}/esearch.fcgi?db=pubmed&rettype=count&retmode=json&term=${encodeURIComponent(term)}${NCBI_KEY}`;
   const res = await fetch(url);
   if (!res.ok) throw new Error(`PubMed count failed: ${res.status}`);
   return Number((await res.json()).esearchresult.count);
@@ -285,37 +313,167 @@ async function updateEvidenceCounts(slug) {
   return row;
 }
 
-// ── Reclassify ────────────────────────────────────────────────────────────────
+// ── Upsert ────────────────────────────────────────────────────────────────────
 
-// Re-fetches every stored study from PubMed and updates only its study_type.
-async function reclassifyAll() {
+async function upsertStudies(rows) {
+  for (let i = 0; i < rows.length; i += 100) {
+    const { error } = await supabase
+      .from('studies')
+      .upsert(rows.slice(i, i + 100), { onConflict: 'pmid' });
+    if (error) throw error;
+  }
+}
+
+// Existing rows keyed by PMID, so a study found by several supplements' searches keeps all of
+// its supplement and topic tags (upserting `supplements: [slug]` used to overwrite them), and is
+// only re-embedded when its abstract text changed.
+async function fetchExisting(pmids) {
+  const map = new Map();
+  for (let i = 0; i < pmids.length; i += 200) {
+    const { data, error } = await supabase
+      .from('studies')
+      .select('pmid, abstract, supplements, topics')
+      .in('pmid', pmids.slice(i, i + 200));
+    if (error) throw error;
+    for (const r of data || []) map.set(r.pmid, r);
+  }
+  return map;
+}
+
+async function fetchAllAbstracts(pmids) {
+  const articles = [];
+  for (let i = 0; i < pmids.length; i += FETCH_BATCH_SIZE) {
+    articles.push(...await fetchAbstracts(pmids.slice(i, i + FETCH_BATCH_SIZE)));
+    await sleep(DELAY_MS);
+  }
+  return articles;
+}
+
+async function embedAll(articles) {
+  const embeddings = [];
+  for (let i = 0; i < articles.length; i += EMBED_BATCH_SIZE) {
+    embeddings.push(...await embedBatch(articles.slice(i, i + EMBED_BATCH_SIZE)));
+  }
+  return embeddings;
+}
+
+// Writes parsed articles. Rows are grouped so every row in one upsert call has the same columns:
+// supabase-js nulls out columns missing from some rows, which would wipe existing embeddings.
+//   fresh   → new study: all columns + embedding
+//   changed → stored study whose abstract text changed: all columns + new embedding
+//   same    → stored study, same text: metadata only, embedding untouched
+// `tagsFor(article, existingRow)` returns the { supplements, topics } to store.
+async function writeArticles(articles, existing, tagsFor) {
+  const fresh = [], changed = [], same = [];
+  for (const a of articles) {
+    const row = existing.get(a.pmid);
+    const out = { ...a, ...tagsFor(a, row) };
+    if (!row) fresh.push(out);
+    else if (row.abstract !== a.abstract) changed.push(out);
+    else same.push(out);
+  }
+
+  const toEmbed = [...fresh, ...changed];
+  if (!dryRun && toEmbed.length) {
+    const embeddings = await embedAll(toEmbed);
+    toEmbed.forEach((r, i) => { r.embedding = embeddings[i]; });
+    await upsertStudies(toEmbed);
+  }
+  if (!dryRun && same.length) await upsertStudies(same);
+  return { fresh: fresh.length, changed: changed.length, same: same.length };
+}
+
+const union = (...lists) => [...new Set(lists.flat().filter(Boolean))];
+
+// ── Topic searches ────────────────────────────────────────────────────────────
+
+// Every search for a supplement: its main term plus one per topic, each in two passes (strong
+// designs, then any design). Returns [{ topic, term, retmax }].
+function searchesFor(slug) {
+  const primary = SUPPLEMENT_SEARCH_TERMS[slug];
+  const substance = SUBSTANCE_TERMS[slug];
+  const topics = [['primary', `(${primary})`]];
+  if (substance) {
+    for (const [topic, q] of Object.entries({ ...DEFAULT_TOPICS, ...(SUPPLEMENT_TOPIC_EXTRAS[slug] || {}) })) {
+      topics.push([topic, `(${substance}) AND ${INTAKE_FILTER} AND (${q})`]);
+    }
+  }
+  return topics.flatMap(([topic, q]) => [
+    { topic, term: `${q} AND ${CORPUS_FILTER} AND ${STRONG_DESIGNS}`, retmax: STRONG_PER_TOPIC },
+    { topic, term: `${q} AND ${CORPUS_FILTER}`, retmax: OTHER_PER_TOPIC },
+  ]);
+}
+
+async function ingestSupplement(slug) {
+  if (!SUPPLEMENT_SEARCH_TERMS[slug]) {
+    console.warn(`  ⚠ No search term for slug "${slug}", skipping`);
+    return 0;
+  }
+  if (!SUBSTANCE_TERMS[slug]) console.warn(`  ⚠ No substance term for "${slug}": only the main search runs`);
+
+  // pmid → topics that found it
+  const found = new Map();
+  const perTopic = {};
+  for (const { topic, term, retmax } of searchesFor(slug)) {
+    const pmids = await searchPubMed(term, retmax);
+    perTopic[topic] = (perTopic[topic] || 0) + pmids.length;
+    for (const id of pmids) found.set(id, union(found.get(id) || [], [topic]));
+    await sleep(DELAY_MS);
+  }
+  const topicSummary = Object.entries(perTopic).map(([t, n]) => `${t} ${n}`).join(', ');
+  process.stdout.write(`${slug}: ${found.size} unique PMIDs (${topicSummary}). Fetching...`);
+
+  const articles = await fetchAllAbstracts([...found.keys()]);
+  const tagged = articles.filter(a => a.populations.length).length;
+  process.stdout.write(` ${articles.length} abstracts, ${tagged} population-tagged.`);
+
+  const evidence = await updateEvidenceCounts(slug);
+  if (evidence) process.stdout.write(` Research base: ${evidence.meta_analyses} MA/SR, ${evidence.rcts} RCTs.`);
+
+  if (!articles.length) {
+    console.log(' nothing to insert.');
+    return 0;
+  }
+
+  const existing = await fetchExisting(articles.map(a => a.pmid));
+  const counts = await writeArticles(articles, existing, (a, row) => ({
+    supplements: union(row?.supplements || [], [slug]),
+    topics: union(row?.topics || [], found.get(a.pmid) || []),
+  }));
+  console.log(`${dryRun ? ' [DRY RUN] would write' : ' ✓'} ${counts.fresh} new, ${counts.changed} re-embedded, ${counts.same} updated.`);
+  return counts.fresh + counts.changed + counts.same;
+}
+
+// ── Refresh ───────────────────────────────────────────────────────────────────
+
+// Re-fetches every stored study (or one supplement's) from PubMed: full abstract, study_type and
+// population tags. Studies whose abstract text changed are re-embedded. Tags are left as stored.
+async function refreshStored(slug) {
   const stored = [];
   for (let from = 0; ; from += 1000) {
-    const { data, error } = await supabase.from('studies').select('pmid, study_type').range(from, from + 999);
+    let q = supabase.from('studies').select('pmid, abstract, supplements, topics, study_type, populations');
+    if (slug) q = q.contains('supplements', [slug]);
+    const { data, error } = await q.order('pmid').range(from, from + 999);
     if (error) throw error;
     stored.push(...data);
     if (data.length < 1000) break;
   }
-  console.log(`Reclassifying ${stored.length} stored studies...`);
+  console.log(`Refreshing ${stored.length} stored studies${dryRun ? ' [DRY RUN]' : ''}...`);
 
-  const current = new Map(stored.map(r => [r.pmid, r.study_type]));
-  const changed = {};
-  for (let i = 0; i < stored.length; i += 200) {
-    const articles = await fetchAbstracts(stored.slice(i, i + 200).map(r => r.pmid));
-    for (const a of articles) {
-      if (a.study_type !== current.get(a.pmid)) (changed[a.study_type] ??= []).push(a.pmid);
-    }
-    await sleep(DELAY_MS);
-  }
+  const existing = new Map(stored.map(r => [r.pmid, r]));
+  const articles = await fetchAllAbstracts(stored.map(r => r.pmid));
+  const missing = stored.length - articles.length;
 
-  for (const [type, ids] of Object.entries(changed)) {
-    console.log(`  → ${type}: ${ids.length} changed`);
-    if (dryRun) continue;
-    for (let i = 0; i < ids.length; i += 200) {
-      const { error } = await supabase.from('studies').update({ study_type: type }).in('pmid', ids.slice(i, i + 200));
-      if (error) throw error;
-    }
-  }
+  const typeChanges = articles.filter(a => a.study_type !== existing.get(a.pmid).study_type).length;
+  const popCounts = {};
+  for (const a of articles) for (const p of a.populations) popCounts[p] = (popCounts[p] || 0) + 1;
+
+  const counts = await writeArticles(articles, existing, (a, row) => ({
+    supplements: row.supplements || [],
+    topics: row.topics || [],
+  }));
+  console.log(`  ${counts.changed} abstracts changed (re-embedded), ${counts.same} unchanged, ${missing} not returned by PubMed (left as stored)`);
+  console.log(`  ${typeChanges} study_type changes; population tags: ${JSON.stringify(popCounts)}`);
 }
 
 // ── Main ──────────────────────────────────────────────────────────────────────
@@ -324,72 +482,15 @@ const args = process.argv.slice(2);
 const dryRun = args.includes('--dry-run');
 const slugArg = args.includes('--slug') ? args[args.indexOf('--slug') + 1] : null;
 
-if (args.includes('--reclassify')) {
-  await reclassifyAll();
+if (args.includes('--refresh') || args.includes('--reclassify')) {
+  await refreshStored(slugArg);
   console.log('\nDone.');
   process.exit(0);
 }
 
-const slugs = slugArg
-  ? [slugArg]
-  : Object.keys(SUPPLEMENT_SEARCH_TERMS);
-
+const slugs = slugArg ? slugArg.split(',') : Object.keys(SUPPLEMENT_SEARCH_TERMS);
 console.log(`Ingesting ${slugs.length} supplement(s)${dryRun ? ' [DRY RUN]' : ''}...\n`);
 
-let totalInserted = 0;
-
-for (const slug of slugs) {
-  const term = SUPPLEMENT_SEARCH_TERMS[slug];
-  if (!term) {
-    console.warn(`  ⚠ No search term for slug "${slug}", skipping`);
-    continue;
-  }
-
-  process.stdout.write(`${slug} — searching PubMed...`);
-  const pmids = await searchPubMed(term);
-  process.stdout.write(` ${pmids.length} PMIDs found. Fetching abstracts...`);
-  await sleep(DELAY_MS);
-
-  const articles = await fetchAbstracts(pmids);
-  process.stdout.write(` ${articles.length} abstracts parsed.`);
-  await sleep(DELAY_MS);
-
-  const evidence = await updateEvidenceCounts(slug);
-  if (evidence) process.stdout.write(` Research base: ${evidence.meta_analyses} MA/SR, ${evidence.rcts} RCTs.`);
-
-  if (!articles.length) {
-    console.log(' nothing to insert.');
-    continue;
-  }
-
-  const existing = await fetchExisting(articles.map(a => a.pmid));
-  const fresh = articles.filter(a => !existing.has(a.pmid));
-  const known = articles.filter(a => existing.has(a.pmid));
-
-  // Embed only studies we don't already have
-  process.stdout.write(` Embedding ${fresh.length} new...`);
-  const allEmbeddings = [];
-  for (let i = 0; i < fresh.length; i += EMBED_BATCH_SIZE) {
-    const batch = fresh.slice(i, i + EMBED_BATCH_SIZE);
-    const embeddings = await embedBatch(batch);
-    allEmbeddings.push(...embeddings);
-  }
-
-  // Two separate upserts so every row in a call has the same columns: supabase-js nulls out
-  // columns missing from some rows, which would wipe existing embeddings.
-  const freshRows = fresh.map((a, i) => ({ ...a, embedding: allEmbeddings[i], supplements: [slug] }));
-  const knownRows = known.map(a => ({ ...a, supplements: [...new Set([...existing.get(a.pmid), slug])] }));
-
-  if (dryRun) {
-    console.log(`\n  [DRY RUN] Would insert ${freshRows.length} and update ${knownRows.length} rows.`);
-  } else {
-    if (freshRows.length) await upsertStudies(freshRows);
-    if (knownRows.length) await upsertStudies(knownRows);
-    console.log(` ✓ ${freshRows.length} inserted, ${knownRows.length} updated.`);
-    totalInserted += freshRows.length + knownRows.length;
-  }
-
-  await sleep(DELAY_MS);
-}
-
-console.log(`\nDone. Total rows upserted: ${totalInserted}`);
+let totalWritten = 0;
+for (const slug of slugs) totalWritten += await ingestSupplement(slug);
+console.log(`\nDone. Total rows ${dryRun ? 'that would be written' : 'written'}: ${totalWritten}`);
