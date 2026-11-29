@@ -1,6 +1,6 @@
 # Spec: Study selection for deep dives and Ask the evidence
 
-**Status:** Approved, ready for implementation (decisions confirmed 2026-11-29)
+**Status:** In progress, paused 2026-11-29 before the pilot ingest. See [6. Rollout](#6-rollout) for what is done and what is next.
 **Date:** 2026-11-29
 **Touches:** `scripts/ingest-pubmed.js`, `scripts/evidence-terms.js`, `scripts/supabase-schema.sql`, `lib/rag.js`, `server.js` (cache versions), `scripts/eval-rag.js`, `scripts/eval/rag-cases.json`
 
@@ -20,6 +20,8 @@ Consequences:
 - **Near-duplicate citations.** Ranking is by similarity alone, so the 5 cited studies often cover the same outcome.
 
 - **Truncated abstracts (found during implementation, 2026-11-29).** `parseAbstractsXml` stored only the first `<AbstractText>` element. In a sample of 40 meta-analyses and 40 RCTs, 27 and 24 were cut off. We held about 40% (MA) and 50% (RCT) of the abstract text, usually Background only, without the Results and Conclusions that the grounding check needs. Fixed in the ingest (all sections are joined, each with its label), and `--refresh` re-fetches and re-embeds every stored study. This alone should reduce refusals.
+
+- **Withdrawn and retracted papers (found 2026-11-29).** The first iron smoke test cited "WITHDRAWN: Iron supplementation in pregnancy" (a superseded Cochrane review). 6 of 1,912 stored studies were withdrawn or retracted; they are deleted, the topic searches exclude `retracted publication[pt]` and `withdrawn[ti]`, and the parser skips them.
 
 ## 2. Goals
 
@@ -71,6 +73,8 @@ New column `populations text[]` on `studies`, filled at ingest from the MeSH ter
 | `pediatric` | any of `Infant`, `Child`, `Child, Preschool`, `Adolescent`, and **none** of `Adult`, `Middle Aged`, `Aged` |
 
 Text fallback (records not yet MeSH-indexed): `pregnan*`, `gestation*`, `prenatal`, `maternal` → `pregnancy`; `children`, `infants`, `pediatric` → `pediatric`.
+
+**Reviews and meta-analyses (added 2026-11-29):** tagged only when the title also names the population. Broad reviews get the Pregnancy/Child MeSH headings for one section among many; the first refresh tagged "Common questions and misconceptions about creatine supplementation" and its caffeine counterpart, which would have excluded strong fitness sources. Primary studies keep the MeSH-only rule.
 
 **Not tagged in v1:** disease populations and the elderly. Much useful supplement evidence comes from patients (berberine in type 2 diabetes, CoQ10 in statin users) and from older adults, and these groups overlap with our users. Excluding them would gut the corpus. We can revisit after the eval.
 
@@ -174,7 +178,7 @@ Nothing in the clients assumes exactly 5 citations:
 | PDF export `SuppScannerApp/src/utils/deepDiveExport.ts` | exports the saved **free** snapshot; findings render `[n]` from the array, sources map `citations` | add the note line (4.6) so the PDF matches the page |
 | Saved deep dives (`saved_deep_dives`) | stored snapshots, never regenerated | none; old snapshots keep their 5 citations, which is fine |
 
-**One real issue found: the "PubMed studies analysed" stat.** `stats.studies_analyzed` (`getStudyStats` in `lib/rag.js`) is the number of **stored** abstracts for the supplement, not the number the summary was built from. Today it shows about 20 next to a 5-study summary. After this change it would show about 150, which overstates what was analysed. Fix: rename the label (web `en.json`/`sv.json` `studiesAnalysed`, app `en.json`) to "PubMed studies in our library" / "PubMed-studier i vårt bibliotek". Keep the field name so cached and saved payloads still parse. Optionally show "5 cited" next to it.
+**One real issue found: the "PubMed studies analysed" stat.** `stats.studies_analyzed` (`getStudyStats` in `lib/rag.js`) is the number of **stored** abstracts for the supplement, not the number the summary was built from. Today it shows about 20 next to a 5-study summary. After this change it would show about 150, which overstates what was analysed. Fix (revised 2026-11-29): **on the server, not by relabelling.** The mobile app has no over-the-air updates, so a label change would only reach users with the next store release. `studies_analyzed` becomes the number of studies the summary was built from (5 free, 8–9 premium), which makes the existing "PubMed studies analysed" label true in every client build. A new `stats.library_size` carries the stored count, which updated clients show as "N PubMed studies in our library" / "N PubMed-studier i vårt bibliotek". Cached and saved payloads keep parsing (same field name).
 
 ## 5. Evaluation
 
@@ -202,15 +206,33 @@ New cases in `rag-cases.json`:
 
 ## 6. Rollout
 
-1. **Baseline eval** on the current corpus.
-2. **Schema migration** (new columns, new `match_studies`). Backwards compatible: the old code ignores the new columns.
-3. **Refresh existing rows** (`npm run ingest:pubmed -- --refresh`): full abstracts, population tags, re-embed changed text. Re-run the eval here to measure the truncation fix on its own.
-4. **Ingest, pilot set:** `omega-3`, `fish-oil`, `vitamin-d3`, `folate`, `iron`, `myo-inositol`, `creatine-monohydrate`, `caffeine` (pregnancy-heavy plus two fitness controls).
-5. **Retrieval changes** behind the new `retrieveStudies` signature, then run the eval on the pilot set and compare with the baseline.
-6. **Full ingest** for all ~100 supplements, then a full eval.
-7. **Bump cache versions**, prewarm free dives, ship.
+Progress as of 2026-11-29. Work is on branch `study-selection`; nothing is pushed or deployed. The production database is shared, so database steps take effect live for newly generated deep dives and Ask the evidence answers (cached dives keep their content until the cache versions deploy).
 
-Each step can ship on its own. The database is shared with production, so steps 3, 4 and 6 take effect live for any deep dive or Ask the evidence answer generated after them (cached dives keep their content until step 7). Step 3 only improves abstract text. Step 4 adds studies to the pool that the current retrieval (top 5 by similarity, no population filter) can already pick, which is why step 5 follows straight after it.
+| # | Step | Status |
+|---|---|---|
+| 1 | Baseline eval | ✅ Done. All gates passed: grounded 97.4%, answered 90.0%, recall@5 100%. Report `scripts/eval/reports/rag-eval-2026-11-29T16-06-00-990Z.json` (local only, reports are gitignored) |
+| 2 | Schema migration | ✅ Applied in the Supabase SQL Editor and verified (columns exist, `match_studies` returns rows with `pair_similarities`). The editor's "potentially harmful" warning is expected: it is triggered by the `drop function`, which only removes the old, unused `match_studies` |
+| 3 | Refresh existing rows | ✅ Done. 666 of 1,912 abstracts were truncated and are now full and re-embedded. Population tags: 86 pregnancy, 66 pediatric (after the review/title rule in 4.2). 6 withdrawn/retracted studies deleted with `--prune-retracted`. Eval after the refresh: answered 70% ❌ (melatonin gap exposed by the full abstracts, plus one noisy ashwagandha run) |
+| 3b | Retrieval changes (`lib/rag.js`) | ✅ Built, evaluated locally, **not committed**. Eval: off-population citations 0% across 95 supplements, recall@5 100%, grounded 94.5%, answered 84.6% ❌. The only failures are the two corpus gaps (melatonin sleep onset, vitamin D infections). The new iron/folate/pregnancy-question cases pass |
+| 4 | Pilot ingest | ⏭ **Next.** Approved after a dry run (below). Command: `npm run ingest:pubmed -- --slug omega-3,fish-oil,vitamin-d3,folate,iron,myo-inositol,creatine-monohydrate,caffeine,melatonin` (melatonin added as the clearest gap case). Then the full eval: the gate should pass once the two gaps close |
+| 5 | Server-side stat fix + web client | To do. See 4.9: `studies_analyzed` becomes the cited count, a new `library_size` field; web note (4.6) and population label (4.6b) |
+| 6 | PR → CI eval → merge → deploy | To do. Backend (Railway) and web (Vercel) deploy together. CI (`.github/workflows/rag-eval.yml`) runs the full eval on PRs touching `lib/rag.js`, ingest or eval files, so step 4 must close the gaps first. Deploying bumps the cache versions (free retrieval 3, premium 4), so dives regenerate as they are opened; prewarm free dives with `scripts/prewarm-encyclopedia.js` |
+| 7 | Full ingest (remaining ~91 supplements) + full eval | To do, **after** the deploy, so the new retrieval handles the big pools from the start |
+| 8 | Mobile client (note, population label) | To do, next app release. The app has no over-the-air updates, which is why the stat fix in step 5 is server-side |
+
+**Why the pilot ingest is safe before the deploy (dry run, 2026-11-29).** Production still runs the old retrieval (top 5 by similarity, no population filter), but the bigger pools are proportionally *less* pregnancy-heavy than today's, because the performance/safety/dosing searches dilute them:
+
+| Supplement | Pregnancy/pediatric now | After pilot ingest |
+|---|---|---|
+| folate | ~15 of ~20 (~65%) | 50 of 152 (33%) |
+| iron | ~15 of ~20 (~60%) | 40 of 140 (29%) |
+| myo-inositol | ~18 of ~20 (~70%) | 38 of 117 (32%) |
+| omega-3 | 5 of ~21 | 17 of 188 (9%) |
+| creatine / caffeine | 2 / 1 | 7 of 148 / 8 of 135 |
+
+Pool sizes after the pilot: 117–191 per supplement; about 1,130 new embeddings (a few cents). Known side effect until the deploy: newly generated free dives for these 9 supplements show the library size (~150) as "PubMed studies analysed".
+
+**Uncommitted on the branch:** `lib/rag.js` (retrieval), `scripts/eval-rag.js` + `scripts/eval/rag-cases.json` (selection suite, 3 cases), `scripts/ingest-pubmed.js` (withdrawn/retracted handling, NCBI retries with backoff), `scripts/evidence-terms.js` (retraction filter, filter grouping).
 
 ## 7. Risks
 

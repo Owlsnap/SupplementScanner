@@ -8,6 +8,7 @@
  *   node scripts/ingest-pubmed.js --dry-run                     # fetch & log, no DB writes
  *   node scripts/ingest-pubmed.js --refresh                     # re-fetch every stored study: full abstract,
  *                                                               # study_type, populations; re-embed changed text
+ *   node scripts/ingest-pubmed.js --refresh --prune-retracted   # also delete stored withdrawn/retracted studies
  *   (--reclassify is an alias of --refresh)
  *
  * Each supplement gets several topic searches (main term + DEFAULT_TOPICS + SUPPLEMENT_TOPIC_EXTRAS
@@ -153,22 +154,44 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // ── NCBI helpers ──────────────────────────────────────────────────────────────
 
+// NCBI answers rate-limited requests with HTTP 429, or with a 200 whose body is an error, so each
+// call checks for the payload it needs (`valid`) and retries with backoff before giving up.
+async function ncbi(url, parse, valid, what) {
+  let last = 'no response';
+  for (let attempt = 1; attempt <= 5; attempt++) {
+    try {
+      const res = await fetch(url, { signal: AbortSignal.timeout(60000) });
+      if (res.ok) {
+        const body = await parse(res);
+        if (valid(body)) return body;
+        last = 'unexpected response body';
+      } else {
+        last = `HTTP ${res.status}`;
+        if (res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429) break; // not retryable
+      }
+    } catch (err) {
+      last = err.message;
+    }
+    if (attempt < 5) await sleep(1000 * 2 ** (attempt - 1));
+  }
+  throw new Error(`PubMed ${what} failed: ${last}`);
+}
+
 async function searchPubMed(term, retmax) {
   const url = `${NCBI_BASE}/esearch.fcgi?db=pubmed&term=${encodeURIComponent(term)}&retmax=${retmax}&retmode=json&sort=relevance${NCBI_KEY}`;
-  const res = await fetch(url);
-  if (!res.ok) throw new Error(`PubMed search failed: ${res.status}`);
-  const json = await res.json();
+  const json = await ncbi(url, r => r.json(), j => Array.isArray(j?.esearchresult?.idlist), 'search');
   return json.esearchresult.idlist; // string[]
 }
 
 async function fetchAbstracts(pmids) {
   if (!pmids.length) return [];
   const url = `${NCBI_BASE}/efetch.fcgi?db=pubmed&id=${pmids.join(',')}&rettype=abstract&retmode=xml${NCBI_KEY}`;
-  const res = await fetch(url);
-  if (!res.ok) throw new Error(`PubMed fetch failed: ${res.status}`);
-  const xml = await res.text();
+  const xml = await ncbi(url, r => r.text(), x => /<PubmedArticleSet/.test(x), 'fetch');
   return parseAbstractsXml(xml);
 }
+
+// PMIDs skipped by the parser as withdrawn or retracted, for --refresh to report (and prune)
+const RETRACTED = new Set();
 
 function parseAbstractsXml(xml) {
   const articles = [];
@@ -190,6 +213,11 @@ function parseAbstractsXml(xml) {
     const populations = classifyPopulations(meshTerms, stripXmlTags(title || ''), studyType);
 
     if (!pmid || !abstract) continue;
+    // Withdrawn (e.g. superseded Cochrane reviews) and retracted papers are never stored or cited
+    if (pubTypes.includes('retracted publication') || /^\s*withdrawn\b/i.test(title || '') || /RetractionIn|"Retraction of"/.test(block)) {
+      RETRACTED.add(pmid);
+      continue;
+    }
 
     articles.push({
       pmid,
@@ -298,9 +326,8 @@ async function embedBatch(articles) {
 
 async function countPubMed(term) {
   const url = `${NCBI_BASE}/esearch.fcgi?db=pubmed&rettype=count&retmode=json&term=${encodeURIComponent(term)}${NCBI_KEY}`;
-  const res = await fetch(url);
-  if (!res.ok) throw new Error(`PubMed count failed: ${res.status}`);
-  return Number((await res.json()).esearchresult.count);
+  const json = await ncbi(url, r => r.json(), j => j?.esearchresult?.count != null, 'count');
+  return Number(json.esearchresult.count);
 }
 
 async function updateEvidenceCounts(slug) {
@@ -472,7 +499,19 @@ async function refreshStored(slug) {
 
   const existing = new Map(stored.map(r => [r.pmid, r]));
   const articles = await fetchAllAbstracts(stored.map(r => r.pmid));
-  const missing = stored.length - articles.length;
+  const retracted = stored.filter(r => RETRACTED.has(r.pmid)).map(r => r.pmid);
+  const missing = stored.length - articles.length - retracted.length;
+
+  if (retracted.length) {
+    console.log(`  ${retracted.length} withdrawn/retracted: ${retracted.join(', ')}`);
+    if (pruneRetracted && !dryRun) {
+      const { error } = await supabase.from('studies').delete().in('pmid', retracted);
+      if (error) throw error;
+      console.log('  → deleted');
+    } else {
+      console.log('  → kept (pass --prune-retracted to delete them)');
+    }
+  }
 
   const typeChanges = articles.filter(a => a.study_type !== existing.get(a.pmid).study_type).length;
   const popCounts = {};
@@ -490,6 +529,7 @@ async function refreshStored(slug) {
 
 const args = process.argv.slice(2);
 const dryRun = args.includes('--dry-run');
+const pruneRetracted = args.includes('--prune-retracted');
 const slugArg = args.includes('--slug') ? args[args.indexOf('--slug') + 1] : null;
 
 if (args.includes('--refresh') || args.includes('--reclassify')) {

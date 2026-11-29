@@ -141,9 +141,10 @@ export const SUPPLEMENT_TOPIC_EXTRAS = {
 // Intake filter for topic searches: broader than SUPPLEMENTATION_FILTER so caffeine/nitrate
 // "ingestion" trials count. Human studies only, except records from the last two years, which
 // are often not MeSH-indexed yet (the parser still tags animal-only records as 'animal').
+// Withdrawn/retracted papers are excluded here (so they don't use up retmax) and by the parser.
 export const INTAKE_FILTER =
   '(supplement*[tiab] OR intake[tiab] OR ingestion[tiab] OR "dietary supplements"[mh] OR "administration, oral"[mh])';
 export const CORPUS_FILTER =
-  `(humans[mh] OR ${new Date().getFullYear() - 1}:3000[dp]) AND english[la] AND 2000:3000[dp]`;
+  `((humans[mh] OR ${new Date().getFullYear() - 1}:3000[dp]) AND english[la] AND 2000:3000[dp] NOT (retracted publication[pt] OR withdrawn[ti]))`;
 export const STRONG_DESIGNS =
   '(meta-analysis[pt] OR systematic review[pt] OR randomized controlled trial[pt])';
