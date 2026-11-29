@@ -187,7 +187,7 @@ function parseAbstractsXml(xml) {
     const pubTypes    = [...block.matchAll(/<PublicationType[^>]*>([\s\S]*?)<\/PublicationType>/g)].map(m => m[1].toLowerCase());
     const meshTerms   = [...block.matchAll(/<DescriptorName[^>]*>([\s\S]*?)<\/DescriptorName>/g)].map(m => m[1].toLowerCase());
     const studyType   = classifyStudy(pubTypes, meshTerms, `${title || ''} ${abstract || ''}`);
-    const populations = classifyPopulations(meshTerms, stripXmlTags(title || ''));
+    const populations = classifyPopulations(meshTerms, stripXmlTags(title || ''), studyType);
 
     if (!pmid || !abstract) continue;
 
@@ -225,22 +225,32 @@ function extractAbstract(block) {
 }
 
 // Population tags used to keep default deep dives on the general adult population
-// (docs/spec-study-selection.md, 4.2). MeSH first; the title fallback only applies to records
-// not yet indexed. Titles, not abstracts: abstracts often say "pregnant women were excluded".
+// (docs/spec-study-selection.md, 4.2). Titles, not abstracts: abstracts often say "pregnant
+// women were excluded".
+//   primary studies (RCT, observational, other): MeSH decides
+//   reviews and meta-analyses: MeSH AND the title must name the population. Broad reviews get
+//     the Pregnancy/Child headings for one section among many ("Common questions and
+//     misconceptions about creatine supplementation"), which would wrongly exclude them.
+//   no MeSH yet (recent records): the title decides
 const PREGNANCY_MESH = ['pregnancy', 'pregnant people', 'lactation', 'breast feeding', 'prenatal care', 'prenatal exposure delayed effects'];
 const PEDIATRIC_MESH = ['infant', 'infant, newborn', 'child', 'child, preschool', 'adolescent'];
 const ADULT_MESH = ['adult', 'young adult', 'middle aged', 'aged', 'aged, 80 and over'];
+const PREGNANCY_TITLE = /\b(pregnan\w*|gestation\w*|prenatal|antenatal|perinatal|maternal|lactat\w*|breast-?feeding)\b/;
+const PEDIATRIC_TITLE = /\b(child(ren|hood)?|infan\w*|pediatric|paediatric|preschool\w*|toddlers?|neonat\w*|newborns?|adolescen\w*|school-?age\w*)\b/;
 
-function classifyPopulations(meshTerms, title) {
+function classifyPopulations(meshTerms, title, studyType) {
+  const t = title.toLowerCase();
+  const isReview = studyType === 'review' || studyType === 'meta-analysis';
   const tags = [];
   if (meshTerms.length) {
-    if (meshTerms.some(m => PREGNANCY_MESH.includes(m) || m.startsWith('pregnancy '))) tags.push('pregnancy');
-    if (meshTerms.some(m => PEDIATRIC_MESH.includes(m)) && !meshTerms.some(m => ADULT_MESH.includes(m))) tags.push('pediatric');
+    const pregnancyMesh = meshTerms.some(m => PREGNANCY_MESH.includes(m) || m.startsWith('pregnancy '));
+    const pediatricMesh = meshTerms.some(m => PEDIATRIC_MESH.includes(m)) && !meshTerms.some(m => ADULT_MESH.includes(m));
+    if (pregnancyMesh && (!isReview || PREGNANCY_TITLE.test(t))) tags.push('pregnancy');
+    if (pediatricMesh && (!isReview || PEDIATRIC_TITLE.test(t))) tags.push('pediatric');
     return tags;
   }
-  const t = title.toLowerCase();
-  if (/\b(pregnan\w*|gestation\w*|prenatal|antenatal|lactating|breastfeeding)\b/.test(t)) tags.push('pregnancy');
-  if (/\b(child(ren)?|infants?|pediatric|paediatric|preschool\w*|toddlers?|neonat\w*)\b/.test(t)) tags.push('pediatric');
+  if (PREGNANCY_TITLE.test(t)) tags.push('pregnancy');
+  if (PEDIATRIC_TITLE.test(t)) tags.push('pediatric');
   return tags;
 }
 
