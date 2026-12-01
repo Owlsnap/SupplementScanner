@@ -251,6 +251,15 @@
     "findingsHeading": "Interesting findings",
     "sourcesHeading": "Sources",
     "studiesAnalysed": "PubMed studies analysed",
+    "libraryNote": "Selected from {{count}} PubMed studies in our library",
+    "populationStudies": {
+      "pregnancy_one": "{{count}} study on pregnancy",
+      "pregnancy_other": "{{count}} studies on pregnancy",
+      "pediatric_one": "{{count}} study on children",
+      "pediatric_other": "{{count}} studies on children"
+    },
+    "listJoin": " and ",
+    "excludedNote": "This summary focuses on healthy adults. Not included: {{list}}. The full deep dive lets you ask about them.",
     "studyTypeLabels": {
       "meta-analysis": "Meta-analysis",
       "rct": "RCT",
@@ -302,6 +311,13 @@
     "disclaimer": "Answers are grounded in retrieved PubMed abstracts and do not constitute medical advice. Always consult a healthcare professional before changing your supplement regimen.",
     "interestingFindings": "Interesting Findings",
     "interestingFindingsIntro": "Notable results from the retrieved studies not covered in the summary above.",
+    "excludedNote": "This report focuses on healthy adults. Not included: {{list}}. Use Ask the evidence to see what they found.",
+    "populationLabel": {
+      "pregnancy": "Pregnancy",
+      "pediatric": "Children"
+    },
+    "populationFindingNote": "From a study in this group only, not general advice.",
+    "libraryNote": "Selected from {{count}} PubMed studies in our library",
     "interactionsTitle": "Interactions with Other Supplements & Medications",
     "interactionsSubtitle": "Known drug and supplement interactions from published literature.",
     "dangerLabel": "Danger",

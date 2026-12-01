@@ -1,6 +1,6 @@
 # Spec: Study selection for deep dives and Ask the evidence
 
-**Status:** In progress. Steps 1–4 done (2026-12-01), eval passes every gate; next is step 5. See [6. Rollout](#6-rollout).
+**Status:** In progress. Steps 1–5 done (2026-12-01); next is step 6, the PR. See [6. Rollout](#6-rollout).
 **Date:** 2026-11-29
 **Touches:** `scripts/ingest-pubmed.js`, `scripts/evidence-terms.js`, `scripts/supabase-schema.sql`, `lib/rag.js`, `server.js` (cache versions), `scripts/eval-rag.js`, `scripts/eval/rag-cases.json`
 
@@ -215,8 +215,8 @@ Progress as of 2026-11-29. Work is on branch `study-selection`; nothing is pushe
 | 3 | Refresh existing rows | ✅ Done. 666 of 1,912 abstracts were truncated and are now full and re-embedded. Population tags: 86 pregnancy, 66 pediatric (after the review/title rule in 4.2). 6 withdrawn/retracted studies deleted with `--prune-retracted`. Eval after the refresh: answered 70% ❌ (melatonin gap exposed by the full abstracts, plus one noisy ashwagandha run) |
 | 3b | Retrieval changes (`lib/rag.js`) | ✅ Committed (`2576d8d`), then revised in step 4 (see "Changes during the pilot" below) |
 | 4 | Pilot ingest + corpus cleanup | ✅ Done 2026-12-01: 9 pilot supplements, plus valerian-root, passionflower, niacin and magnesium-l-threonate (their pools were mostly passing mentions, see below). **Eval passes every gate:** coverage 97% (baseline 95%), answered 100% (90%), refusals 100%, injection 100%, cited sentences 76.2% (63.6%), grounded 93.9% (97.4%), recall@5 97.5% (100%), off-population citations 0%. Report `rag-eval-2026-11-30T23-41-26-096Z.json` |
-| 5 | Server-side stat fix + web client | ⏭ **Next.** See 4.9: `studies_analyzed` becomes the cited count, a new `library_size` field; web note (4.6) and population label (4.6b) |
-| 6 | PR → CI eval → merge → deploy | To do. Backend (Railway) and web (Vercel) deploy together. CI (`.github/workflows/rag-eval.yml`) runs the full eval on PRs touching `lib/rag.js`, ingest or eval files, so step 4 must close the gaps first. Deploying bumps the cache versions (free retrieval 3, premium 4), so dives regenerate as they are opened; prewarm free dives with `scripts/prewarm-encyclopedia.js` |
+| 5 | Server-side stat fix + web client | ✅ Done 2026-12-01. API: `stats` now describes the cited studies (`studies_analyzed` = 5 free / 8–9 premium, with their types and years), so every client build shows a true "N PubMed studies analysed"; new `library` (free) and `library_size` (premium) carry the stored pool. Web: excluded-studies note on both pages, labelled population finding, "Selected from N PubMed studies in our library", en + sv strings (`src/utils/populationNote.ts` formats the counts) |
+| 6 | PR → CI eval → merge → deploy | ⏭ **Next.** Backend (Railway) and web (Vercel) deploy together. CI (`.github/workflows/rag-eval.yml`) runs the full eval on PRs touching `lib/rag.js`, ingest or eval files. Deploying bumps the cache versions (free retrieval 3, premium 4), so dives regenerate as they are opened; prewarm free dives with `scripts/prewarm-encyclopedia.js`. Pre-existing, not from this branch: `format:check` already fails on `DeepDivePage.tsx`, `PremiumDeepDivePage.tsx` and others, and `npm run lint` only covers .js/.jsx |
 | 7 | Full ingest (remaining ~91 supplements) + full eval | To do, **after** the deploy, so the new retrieval handles the big pools from the start |
 | 8 | Mobile client (note, population label) | To do, next app release. The app has no over-the-air updates, which is why the stat fix in step 5 is server-side |
 
