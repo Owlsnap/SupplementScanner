@@ -36,3 +36,6 @@ SuppScannerApp/dist/
 
 # RAG eval run reports (CI uploads them as artifacts)
 scripts/eval/reports/
+
+# Local backups of database rows written by maintenance scripts (may be large)
+backups/

@@ -3,6 +3,7 @@ import { ArrowLeft, Warning, Lightning, CheckCircle, Info, BookmarkSimple, Lock 
 import type { EvidenceTier } from '../data/encyclopediaData';
 import { useLanguage } from '../contexts/LanguageContext';
 import { useAuth, supabase } from '../contexts/AuthContext';
+import { excludedStudiesList } from '../utils/populationNote';
 
 interface DosingInfo {
   low: string;
@@ -59,12 +60,17 @@ interface GroundedDeepDiveContent {
   summary: string;
   findings: { text: string; citations: number[] }[];
   citations: GroundedCitation[];
+  // Describes the cited studies (the summary was built from these)
   stats: {
     studies_analyzed: number;
     type_counts: Record<string, number>;
     year_min: number | null;
     year_max: number | null;
   };
+  // Everything stored for the supplement; absent in content cached before 2026-12
+  library?: { size: number };
+  // Studies left out of the summary, e.g. { pregnancy: 12 }
+  excluded_populations?: Record<string, number>;
   insufficient_evidence: boolean;
 }
 
@@ -414,7 +420,22 @@ export default function DeepDivePage({
                   {t(`deepDive.studyTypeLabels.${k}`)} · {grounded.stats.type_counts[k]}
                 </span>
               ))}
+              {grounded.library && grounded.library.size > grounded.stats.studies_analyzed && (
+                <span style={{ ...bodyTextStyle, fontSize: '0.75rem', color: 'var(--text-secondary)', flexBasis: '100%' }}>
+                  {t('deepDive.libraryNote', { count: grounded.library.size })}
+                </span>
+              )}
             </div>
+
+            {/* Pregnancy/children studies left out of the summary (spec 4.6) */}
+            {excludedStudiesList(t, grounded.excluded_populations) && (
+              <div style={{ ...cardStyle, display: 'flex', gap: '0.625rem', alignItems: 'flex-start' }}>
+                <Info size={18} color="#3f6560" style={{ flexShrink: 0, marginTop: '2px' }} />
+                <p style={{ ...bodyTextStyle, fontSize: '0.8125rem', margin: 0 }}>
+                  {t('deepDive.excludedNote', { list: excludedStudiesList(t, grounded.excluded_populations) })}
+                </p>
+              </div>
+            )}
 
             {grounded.insufficient_evidence && (
               <div style={{ ...cardStyle, borderLeft: '3px solid var(--card-warning-border)' }}>

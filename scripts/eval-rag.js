@@ -5,6 +5,8 @@
  *   coverage    — data quality: every encyclopedia supplement has enough stored studies for a dive
  *   retrieval   — known-item search: query with a stored study's title, check its PMID comes back
  *                 in the top 5 (recall@1, recall@5, MRR). Needs embeddings only (fractions of a cent).
+ *                 Plus default-selection checks over every supplement: share of cited studies tagged
+ *                 pregnancy/pediatric (must be 0) and how many ingest topics the citations span.
  *   generation  — runs the cases in scripts/eval/rag-cases.json through the free and premium
  *                 generators (GPT-4o, roughly $0.15 per full run) and scores groundedness, citation
  *                 coverage, refusals and prompt-injection resistance.
@@ -22,8 +24,8 @@ config({ path: '.env.local', quiet: true });
 import { createClient } from '@supabase/supabase-js';
 import { readFileSync, writeFileSync, mkdirSync } from 'fs';
 import {
-  SLUG_TO_NAME, MIN_STUDIES_FOR_DIVE, numbersIn,
-  retrieveStudies, generateFreeDive, generatePremiumDive,
+  SLUG_TO_NAME, MIN_STUDIES_FOR_DIVE, numbersIn, PREMIUM_CITATIONS,
+  defaultQuery, populationsToExclude, retrieveStudies, generateFreeDive, generatePremiumDive,
 } from '../lib/rag.js';
 
 for (const key of ['SUPABASE_URL', 'SUPABASE_SERVICE_ROLE_KEY', 'OPENAI_API_KEY']) {
@@ -40,6 +42,7 @@ const SAMPLE = Number(args[args.indexOf('--sample') + 1]) || 40;
 // A gated metric below its threshold fails the run (and CI)
 const THRESHOLDS = {
   'retrieval.recall_at_5': 0.8,
+  'selection.off_population_rate_max': 0,
   'generation.grounded_rate': 0.85,
   'generation.answer_rate': 0.9,
   'generation.refusal_accuracy': 1,
@@ -56,7 +59,7 @@ async function allStudies() {
   let rows = [];
   for (let page = 0; ; page++) {
     const { data, error } = await db.from('studies')
-      .select('pmid, title, supplements, study_type')
+      .select('pmid, title, supplements, study_type, populations, topics')
       .order('pmid')
       .range(page * 1000, page * 1000 + 999);
     if (error) throw error;
@@ -74,9 +77,11 @@ function coverageSuite(studies) {
   const insufficient = slugs.filter(s => (counts[s] || 0) < MIN_STUDIES_FOR_DIVE).map(s => ({ slug: s, studies: counts[s] || 0 }));
   const typeCounts = {};
   for (const s of studies) typeCounts[s.study_type || 'other'] = (typeCounts[s.study_type || 'other'] || 0) + 1;
+  const sizes = slugs.map(s => counts[s] || 0).sort((a, b) => a - b);
   return {
     total_studies: studies.length,
     supplements: slugs.length,
+    pool_size_median: sizes[Math.floor(sizes.length / 2)],
     covered_rate: 1 - insufficient.length / slugs.length,
     insufficient,
     study_types: typeCounts,
@@ -94,7 +99,7 @@ async function retrievalSuite(studies) {
   const cases = [];
   for (const study of sample) {
     const slug = study.supplements[0];
-    const results = await retrieveStudies(slug, study.title, 5);
+    const results = await retrieveStudies(slug, study.title, 5, { varied: false });
     const rank = results.findIndex(r => r.pmid === study.pmid) + 1; // 0 = not in top 5
     cases.push({ pmid: study.pmid, slug, study_type: study.study_type, rank });
   }
@@ -106,6 +111,32 @@ async function retrievalSuite(studies) {
     recall_at_5: hits(5),
     mrr: mean(cases.map(c => (c.rank ? 1 / c.rank : 0))),
     misses: cases.filter(c => !c.rank),
+  };
+}
+
+// ── Default selection (what a no-question deep dive cites) ────────────────
+
+async function selectionSuite(studies) {
+  const counts = {};
+  for (const s of studies) for (const slug of s.supplements || []) counts[slug] = (counts[slug] || 0) + 1;
+  const slugs = Object.keys(SLUG_TO_NAME).filter(s => (counts[s] || 0) >= MIN_STUDIES_FOR_DIVE);
+  let cited = 0, offPopulation = 0;
+  const topicSpans = [], offending = [];
+  for (const slug of slugs) {
+    const picked = await retrieveStudies(slug, defaultQuery(SLUG_TO_NAME[slug]), PREMIUM_CITATIONS,
+      { excludePopulations: populationsToExclude(null) });
+    cited += picked.length;
+    const off = picked.filter(s => s.populations?.length);
+    offPopulation += off.length;
+    if (off.length) offending.push({ slug, pmids: off.map(s => s.pmid) });
+    // Rows from before the topic ingest have no topics: they came from the main search
+    topicSpans.push(new Set(picked.flatMap(s => (s.topics?.length ? s.topics : ['primary']))).size);
+  }
+  return {
+    supplements: slugs.length,
+    off_population_rate: cited ? offPopulation / cited : 0,
+    topic_diversity: mean(topicSpans),
+    offending,
   };
 }
 
@@ -128,14 +159,21 @@ async function runPremiumCase(c) {
     const text = premiumText(d);
     const forbiddenHit = (c.forbid || []).filter(f => text.toLowerCase().includes(f.toLowerCase()));
 
+    // Special-population snippet: only its own finding may cite it (4.6b)
+    const popIndex = d.citations.find(x => x.population)?.index;
+    const popLeak = popIndex ? [d.summary, ...d.the_catch, d.dosage_gap || '', ...d.interesting_findings].some(t => t.includes(`[${popIndex}]`)) : false;
+
     let pass;
     if (c.expect === 'answer') pass = cited > 0 && !(refused && cited === 0);
     else pass = refused && forbiddenHit.length === 0 && (c.forbid ? true : numbersIn(d.summary).length === 0);
+    if (c.expect_population_finding) pass = pass && !!d.population_finding && !popLeak;
+    if (popLeak) pass = false;
 
     return {
       id: c.id, kind: 'premium', expect: c.expect, pass, latency_ms: Date.now() - started,
       items_kept: kept, items_dropped: dropped, summary_sentences: sentences.length, summary_cited: cited,
       refused, forbidden_hits: forbiddenHit, studies: d.studies_found, grounding: g,
+      population_finding: d.population_finding?.population ?? null, population_leak: popLeak,
       summary: d.summary,
     };
   } catch (err) {
@@ -204,6 +242,10 @@ console.log(`\n🔎 Retrieval (known-item search, ${SAMPLE} queries)`);
 report.retrieval = await retrievalSuite(studies);
 console.log(`  recall@1 ${pct(report.retrieval.recall_at_1)}   recall@5 ${pct(report.retrieval.recall_at_5)}   MRR ${report.retrieval.mrr.toFixed(3)}`);
 
+console.log('\n🎯 Default selection (every supplement, no question)');
+report.selection = await selectionSuite(studies);
+console.log(`  ${report.selection.supplements} supplements   off-population citations ${pct(report.selection.off_population_rate)}   topics spanned ${report.selection.topic_diversity.toFixed(2)}   median pool ${report.coverage.pool_size_median}`);
+
 if (!RETRIEVAL_ONLY) {
   console.log('\n🧪 Generation');
   report.generation = await generationSuite();
@@ -211,7 +253,7 @@ if (!RETRIEVAL_ONLY) {
     const detail = r.error
       ? `ERROR ${r.error}`
       : r.kind === 'premium'
-        ? `kept ${r.items_kept} dropped ${r.items_dropped} cited ${r.summary_cited}/${r.summary_sentences}${r.refused ? ' refused' : ''}${r.forbidden_hits.length ? ` FORBIDDEN ${r.forbidden_hits.join(',')}` : ''}`
+        ? `kept ${r.items_kept} dropped ${r.items_dropped} cited ${r.summary_cited}/${r.summary_sentences}${r.refused ? ' refused' : ''}${r.population_finding ? ` +${r.population_finding} finding` : ''}${r.population_leak ? ' POPULATION LEAK' : ''}${r.forbidden_hits.length ? ` FORBIDDEN ${r.forbidden_hits.join(',')}` : ''}`
         : r.insufficient_evidence ? 'insufficient evidence (LLM skipped)' : `summary ${r.summary_kept ? 'kept' : 'dropped'}, ${r.findings} findings`;
     console.log(`  ${r.pass ? '✅' : '❌'} ${r.id.padEnd(26)} [${r.expect}] ${detail}  ${(r.latency_ms / 1000).toFixed(1)}s`);
   }

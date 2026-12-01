@@ -234,6 +234,15 @@
     "findingsHeading": "Intressanta fynd",
     "sourcesHeading": "Källor",
     "studiesAnalysed": "PubMed-studier analyserade",
+    "libraryNote": "Utvalda bland {{count}} PubMed-studier i vårt bibliotek",
+    "populationStudies": {
+      "pregnancy_one": "{{count}} studie om graviditet",
+      "pregnancy_other": "{{count}} studier om graviditet",
+      "pediatric_one": "{{count}} studie om barn",
+      "pediatric_other": "{{count}} studier om barn"
+    },
+    "listJoin": " och ",
+    "excludedNote": "Sammanfattningen fokuserar på friska vuxna. Inte med: {{list}}. I den fullständiga djupdykningen kan du fråga om dem.",
     "studyTypeLabels": {
       "meta-analysis": "Metaanalys",
       "rct": "RCT",
@@ -285,6 +294,13 @@
     "disclaimer": "Svaren är grundade i hämtade PubMed-abstrakt och utgör inte medicinsk rådgivning. Rådfråga alltid en vårdprofessional innan du ändrar ditt tillskottsintag.",
     "interestingFindings": "Intressanta fynd",
     "interestingFindingsIntro": "Anmärkningsvärda resultat från de hämtade studierna som inte täcks i sammanfattningen ovan.",
+    "excludedNote": "Rapporten fokuserar på friska vuxna. Inte med: {{list}}. Använd Fråga evidensen för att se vad de visade.",
+    "populationLabel": {
+      "pregnancy": "Graviditet",
+      "pediatric": "Barn"
+    },
+    "populationFindingNote": "Gäller bara studier i den här gruppen, inte generella råd.",
+    "libraryNote": "Utvalda bland {{count}} PubMed-studier i vårt bibliotek",
     "interactionsTitle": "Interaktioner med andra tillskott & läkemedel",
     "interactionsSubtitle": "Kända läkemedels- och tillskottsinteraktioner från publicerad litteratur.",
     "dangerLabel": "Fara",

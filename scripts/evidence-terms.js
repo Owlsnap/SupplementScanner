@@ -113,3 +113,106 @@ export const PUBTYPE_FILTERS = {
   meta_analyses: '(meta-analysis[pt] OR systematic review[pt])',
   rcts:          'randomized controlled trial[pt]',
 };
+
+// ── Retrieval corpus: topic searches (docs/spec-study-selection.md, 4.1) ──────────────────────
+// Besides the supplement's main search term (topic "primary"), the ingest runs one search per
+// topic so the stored pool covers what users ask about, not just PubMed's top 20 for one query.
+// Each is combined with the supplement's SUBSTANCE_TERMS entry; results go through isOnTarget below.
+export const DEFAULT_TOPICS = {
+  performance: 'exercise[tiab] OR "athletic performance"[mh] OR "muscle strength"[mh] OR "body composition"[mh] OR athletes[tiab] OR training[tiab]',
+  safety:      '"adverse effects"[sh] OR safety[tiab] OR tolerability[tiab] OR "side effects"[tiab] OR toxicity[tiab]',
+  dosing:      'dose-response[tiab] OR "dose-response relationship, drug"[mh] OR dosage[tiab] OR pharmacokinetics[tiab] OR bioavailability[tiab]',
+};
+
+// Per-supplement extra topics: questions users ask that the main term and defaults miss.
+export const SUPPLEMENT_TOPIC_EXTRAS = {
+  'vitamin-d3':           { infections: '"respiratory tract infections"[mh] OR infection*[tiab] OR immune[tiab]', bone_muscle: 'fracture*[tiab] OR falls[tiab] OR "bone density"[mh] OR muscle[tiab]' },
+  'omega-3':              { cardiovascular: 'cardiovascular[tiab] OR triglyceride*[tiab]', brain_mood: 'depress*[tiab] OR cognit*[tiab]', joints_inflammation: 'inflammat*[tiab] OR joint*[tiab]' },
+  'fish-oil':             { cardiovascular: 'cardiovascular[tiab] OR triglyceride*[tiab]', brain_mood: 'depress*[tiab] OR cognit*[tiab]', joints_inflammation: 'inflammat*[tiab] OR joint*[tiab]' },
+  'iron':                 { deficiency_fatigue: 'anemia[tiab] OR anaemia[tiab] OR ferritin[tiab] OR fatigue[tiab]' },
+  'folate':               { homocysteine_mood: 'homocysteine[tiab] OR depress*[tiab] OR cognit*[tiab]' },
+  'myo-inositol':         { metabolic_hormonal: '"polycystic ovary syndrome"[mh] OR insulin[tiab] OR metabolic[tiab]', mood: 'anxiety[tiab] OR depress*[tiab] OR panic[tiab]' },
+  'creatine-monohydrate': { cognition: 'cognit*[tiab] OR memory[tiab] OR brain[tiab]', aging: 'older adults[tiab] OR sarcopenia[tiab] OR aging[tiab]' },
+  'caffeine':             { cognition_sleep: 'cognit*[tiab] OR alertness[tiab] OR sleep[tiab]' },
+  'ashwagandha':          { stress_sleep: 'stress[tiab] OR cortisol[tiab] OR anxiety[tiab] OR sleep[tiab]', testosterone: 'testosterone[tiab]' },
+  'melatonin':            { sleep_onset: '"sleep latency"[tiab] OR "sleep onset"[tiab] OR insomnia[tiab] OR "jet lag"[tiab]' },
+};
+
+// Corpus filter for topic searches. Human studies only, except records from the last two years,
+// which are often not MeSH-indexed yet (the parser still tags animal-only records as 'animal').
+// Withdrawn/retracted papers are excluded here (so they don't use up retmax) and by the parser.
+// There is deliberately no "supplementation" filter: it excluded trials worded as drug
+// administration (e.g. the main melatonin sleep-onset meta-analysis); isOnTarget handles the
+// passing mentions it was meant to keep out.
+export const CORPUS_FILTER =
+  `((humans[mh] OR ${new Date().getFullYear() - 1}:3000[dp]) AND english[la] AND 2000:3000[dp] NOT (retracted publication[pt] OR withdrawn[ti]))`;
+export const STRONG_DESIGNS =
+  '(meta-analysis[pt] OR systematic review[pt] OR randomized controlled trial[pt])';
+
+// ── On-target check ───────────────────────────────────────────────────────────────────────────
+// Topic searches match any abstract that mentions the substance, including trials of something
+// else that name it once as a comparator ("magnesium for insomnia… compared with melatonin").
+// About a quarter of the first pilot pools were such passing mentions, and the retrieval variety
+// step favoured them because they are unlike the real studies. A study counts for a supplement
+// when the substance (or a synonym below) is in its title or appears at least twice in its abstract.
+
+// Names the check accepts besides the SUBSTANCE_TERMS words. Only used here: SUBSTANCE_TERMS also
+// drives the research-base counts, which should not change with this list.
+export const ON_TARGET_SYNONYMS = {
+  'omega-3':      ['n-3 pufa', 'n-3 polyunsaturated', 'omega-3 pufa', 'omega-3 polyunsaturated', 'dha', 'epa', 'docosahexaenoic', 'eicosapentaenoic', 'krill oil', 'marine oil'],
+  'fish-oil':     ['n-3 pufa', 'n-3 polyunsaturated', 'omega-3 pufa', 'omega-3 polyunsaturated', 'dha', 'epa', 'krill oil', 'marine oil'],
+  'vitamin-d3':   ['25-hydroxyvitamin d', '25(oh)d', 'calcifediol', 'vitamin d3', 'vitamin d supplementation'],
+  'folate':       ['methylfolate', '5-mthf', 'methyltetrahydrofolate', 'vitamin b9'],
+  'iron':         ['ferrous', 'ferric', 'iron-deficiency'],
+  'myo-inositol': ['d-chiro-inositol'],
+  'alpha-gpc':    ['glycerylphosphorylcholine', 'glycerophosphorylcholine', 'choline alphoscerate'],
+  'nadh':         ['nicotinamide adenine dinucleotide'],
+  'eaas':         ['eaa', 'eaas'],
+  'vitamin-d3-k2': ['vitamins d3 and k2', 'vitamins k2 and d3', 'menaquinone', 'mk-7'],
+  'tart-cherry':  ['cherry juice', 'cherry concentrate', 'cherry powder', 'cherry supplementation'],
+};
+
+// Text as the matcher sees it: HTML entities decoded (older rows store "&#x3b2;-alanine"),
+// Greek letters spelled out, lower case.
+export function normalizeForMatch(text) {
+  return String(text || '')
+    .replace(/&#x([0-9a-f]+);/gi, (_, h) => String.fromCodePoint(parseInt(h, 16)))
+    .replace(/&#(\d+);/g, (_, d) => String.fromCodePoint(Number(d)))
+    .replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>')
+    .replace(/β/g, 'beta').replace(/α/g, 'alpha').replace(/ω/g, 'omega')
+    .toLowerCase();
+}
+
+function wordPattern(word, prefix) {
+  // Singular and plural both count ("essential amino acid(s)", "probiotic(s)")
+  if (!prefix && word.length > 4 && word.endsWith('s') && !word.endsWith('ss')) word = word.slice(0, -1);
+  const body = word.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/[-\s]+/g, '[-\\s]?');
+  // Plurals and numbered forms count ("acids", "vitamin D3", "K2"); a trailing * in PubMed syntax is a prefix
+  return new RegExp(`\\b${body}${prefix ? '' : '(?:\\d+)?s?\\b'}`, 'g');
+}
+
+const patternCache = new Map();
+function substancePatterns(slug) {
+  if (patternCache.has(slug)) return patternCache.get(slug);
+  const term = SUBSTANCE_TERMS[slug];
+  const patterns = term
+    ? [
+        ...[...term.matchAll(/"([^"]+)"\[tiab\]|([\w'-]+\*?)\[tiab\]/g)].map(m => {
+          const word = normalizeForMatch(m[1] || m[2]);
+          return wordPattern(word.replace(/\*$/, ''), word.endsWith('*'));
+        }),
+        ...(ON_TARGET_SYNONYMS[slug] || []).map(w => wordPattern(normalizeForMatch(w), false)),
+      ]
+    : null;
+  patternCache.set(slug, patterns);
+  return patterns;
+}
+
+export function isOnTarget(slug, { title = '', abstract = '' }) {
+  const patterns = substancePatterns(slug);
+  if (!patterns) return true; // no substance term: nothing to check against
+  const t = normalizeForMatch(title);
+  const a = normalizeForMatch(abstract);
+  if (patterns.some(p => (t.match(p) || []).length)) return true;
+  return patterns.reduce((n, p) => n + (a.match(p) || []).length, 0) >= 2;
+}

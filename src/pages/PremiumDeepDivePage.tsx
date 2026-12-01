@@ -7,6 +7,7 @@ import type { EvidenceTier } from '../data/encyclopediaData';
 import SourceCard, { type Citation } from '../components/SourceCard';
 import InteractionSource, { type InteractionSourceType } from '../components/InteractionSource';
 import { useLanguage } from '../contexts/LanguageContext';
+import { excludedStudiesList, type Population } from '../utils/populationNote';
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 
@@ -25,6 +26,12 @@ interface PremiumDeepDiveData {
   the_catch: string[];
   dosage_gap: string | null;
   interesting_findings: string[];
+  // One finding about a heavily studied group, shown with its label (spec 4.6b)
+  population_finding?: { population: Population; text: string } | null;
+  // Studies left out of this report, e.g. { pregnancy: 12 } (spec 4.6)
+  excluded_populations?: Record<string, number>;
+  // Studies stored for the supplement; absent in reports cached before 2026-12
+  library_size?: number;
   research_base: ResearchBase | null;
   citations: Citation[];
   studies_found: number;
@@ -427,8 +434,18 @@ export default function PremiumDeepDivePage({
               </p>
             </div>
 
+            {/* Pregnancy/children studies left out of this report (spec 4.6) */}
+            {excludedStudiesList(t, data.excluded_populations) && (
+              <div style={{ ...cardStyle, display: 'flex', gap: '0.625rem', alignItems: 'flex-start' }}>
+                <Info size={18} color="#3f6560" style={{ flexShrink: 0, marginTop: '2px' }} />
+                <p style={{ ...bodyText, fontSize: '0.8125rem', margin: 0 }}>
+                  {t('premiumDeepDive.excludedNote', { list: excludedStudiesList(t, data.excluded_populations) })}
+                </p>
+              </div>
+            )}
+
             {/* 5 — Interesting findings [PREMIUM] */}
-            {data.interesting_findings.length > 0 && (
+            {(data.interesting_findings.length > 0 || data.population_finding) && (
               <div style={{ ...cardStyle, borderLeft: '3px solid #3f6560' }}>
                 <div style={sectionTitle}>
                   <Sparkle size={18} color="#3f6560" weight="fill" />
@@ -444,6 +461,24 @@ export default function PremiumDeepDivePage({
                     </li>
                   ))}
                 </ul>
+                {data.population_finding && (
+                  <div style={{ marginTop: '0.875rem', background: 'var(--bg-hover)', borderRadius: '10px', padding: '0.75rem 0.875rem' }}>
+                    <span style={{
+                      display: 'inline-block', marginBottom: '0.375rem',
+                      background: 'var(--primary-light)', color: '#3f6560', border: '1px solid var(--border-strong)',
+                      borderRadius: '999px', padding: '0.125rem 0.5rem', fontSize: '0.6875rem', fontWeight: 700,
+                      fontFamily: "'Inter', sans-serif", textTransform: 'uppercase', letterSpacing: '0.4px',
+                    }}>
+                      {t(`premiumDeepDive.populationLabel.${data.population_finding.population}`)}
+                    </span>
+                    <p style={{ ...bodyText, fontSize: '0.875rem', color: 'var(--text-muted)', lineHeight: 1.65, margin: '0 0 0.25rem' }}>
+                      {renderSummaryWithCitations(data.population_finding.text)}
+                    </p>
+                    <p style={{ fontFamily: "'Inter', sans-serif", fontSize: '0.75rem', color: 'var(--text-secondary)', margin: 0 }}>
+                      {t('premiumDeepDive.populationFindingNote')}
+                    </p>
+                  </div>
+                )}
               </div>
             )}
 
@@ -684,6 +719,11 @@ export default function PremiumDeepDivePage({
                   <CheckCircle size={18} color="#00685f" />
                   {t('premiumDeepDive.sources', { count: data.citations.length })}
                 </div>
+                {!!data.library_size && data.library_size > data.citations.length && (
+                  <p style={{ fontFamily: "'Inter', sans-serif", fontSize: '0.75rem', color: 'var(--text-secondary)', margin: '0 0 0.75rem' }}>
+                    {t('premiumDeepDive.libraryNote', { count: data.library_size })}
+                  </p>
+                )}
                 <div style={{ display: 'flex', flexDirection: 'column', gap: '0.625rem' }}>
                   {data.citations.map(citation => (
                     <SourceCard key={citation.pmid} citation={citation} />
