@@ -1,6 +1,6 @@
 # Spec: Study selection for deep dives and Ask the evidence
 
-**Status:** In progress, paused 2026-11-29 before the pilot ingest. See [6. Rollout](#6-rollout) for what is done and what is next.
+**Status:** In progress. Steps 1–4 done (2026-12-01), eval passes every gate; next is step 5. See [6. Rollout](#6-rollout).
 **Date:** 2026-11-29
 **Touches:** `scripts/ingest-pubmed.js`, `scripts/evidence-terms.js`, `scripts/supabase-schema.sql`, `lib/rag.js`, `server.js` (cache versions), `scripts/eval-rag.js`, `scripts/eval/rag-cases.json`
 
@@ -119,7 +119,7 @@ $$;
 
 1. Call `match_studies` for the **top 40 candidates**.
 2. Apply the existing `STUDY_QUALITY_BOOST` to get `rank`.
-3. **Choose for variety** with MMR (maximal marginal relevance, λ = 0.7): repeatedly pick the candidate that maximises `λ·rank − (1−λ)·max_similarity_to_already_picked`. This needs candidate embeddings, so the RPC returns them, or we compute the study-to-study similarity in SQL.
+3. **Choose for variety** (open call only; questions use plain ranking, see 6 "Changes during the pilot") with MMR (maximal marginal relevance, λ = 0.7): repeatedly pick the candidate that maximises `λ·rank − (1−λ)·max_similarity_to_already_picked`. This needs candidate embeddings, so the RPC returns them, or we compute the study-to-study similarity in SQL.
 4. Return the top `count`.
 
 Call sites:
@@ -213,9 +213,9 @@ Progress as of 2026-11-29. Work is on branch `study-selection`; nothing is pushe
 | 1 | Baseline eval | ✅ Done. All gates passed: grounded 97.4%, answered 90.0%, recall@5 100%. Report `scripts/eval/reports/rag-eval-2026-11-29T16-06-00-990Z.json` (local only, reports are gitignored) |
 | 2 | Schema migration | ✅ Applied in the Supabase SQL Editor and verified (columns exist, `match_studies` returns rows with `pair_similarities`). The editor's "potentially harmful" warning is expected: it is triggered by the `drop function`, which only removes the old, unused `match_studies` |
 | 3 | Refresh existing rows | ✅ Done. 666 of 1,912 abstracts were truncated and are now full and re-embedded. Population tags: 86 pregnancy, 66 pediatric (after the review/title rule in 4.2). 6 withdrawn/retracted studies deleted with `--prune-retracted`. Eval after the refresh: answered 70% ❌ (melatonin gap exposed by the full abstracts, plus one noisy ashwagandha run) |
-| 3b | Retrieval changes (`lib/rag.js`) | ✅ Built, evaluated locally, **not committed**. Eval: off-population citations 0% across 95 supplements, recall@5 100%, grounded 94.5%, answered 84.6% ❌. The only failures are the two corpus gaps (melatonin sleep onset, vitamin D infections). The new iron/folate/pregnancy-question cases pass |
-| 4 | Pilot ingest | ⏭ **Next.** Approved after a dry run (below). Command: `npm run ingest:pubmed -- --slug omega-3,fish-oil,vitamin-d3,folate,iron,myo-inositol,creatine-monohydrate,caffeine,melatonin` (melatonin added as the clearest gap case). Then the full eval: the gate should pass once the two gaps close |
-| 5 | Server-side stat fix + web client | To do. See 4.9: `studies_analyzed` becomes the cited count, a new `library_size` field; web note (4.6) and population label (4.6b) |
+| 3b | Retrieval changes (`lib/rag.js`) | ✅ Committed (`2576d8d`), then revised in step 4 (see "Changes during the pilot" below) |
+| 4 | Pilot ingest + corpus cleanup | ✅ Done 2026-12-01: 9 pilot supplements, plus valerian-root, passionflower, niacin and magnesium-l-threonate (their pools were mostly passing mentions, see below). **Eval passes every gate:** coverage 97% (baseline 95%), answered 100% (90%), refusals 100%, injection 100%, cited sentences 76.2% (63.6%), grounded 93.9% (97.4%), recall@5 97.5% (100%), off-population citations 0%. Report `rag-eval-2026-11-30T23-41-26-096Z.json` |
+| 5 | Server-side stat fix + web client | ⏭ **Next.** See 4.9: `studies_analyzed` becomes the cited count, a new `library_size` field; web note (4.6) and population label (4.6b) |
 | 6 | PR → CI eval → merge → deploy | To do. Backend (Railway) and web (Vercel) deploy together. CI (`.github/workflows/rag-eval.yml`) runs the full eval on PRs touching `lib/rag.js`, ingest or eval files, so step 4 must close the gaps first. Deploying bumps the cache versions (free retrieval 3, premium 4), so dives regenerate as they are opened; prewarm free dives with `scripts/prewarm-encyclopedia.js` |
 | 7 | Full ingest (remaining ~91 supplements) + full eval | To do, **after** the deploy, so the new retrieval handles the big pools from the start |
 | 8 | Mobile client (note, population label) | To do, next app release. The app has no over-the-air updates, which is why the stat fix in step 5 is server-side |
@@ -232,7 +232,14 @@ Progress as of 2026-11-29. Work is on branch `study-selection`; nothing is pushe
 
 Pool sizes after the pilot: 117–191 per supplement; about 1,130 new embeddings (a few cents). Known side effect until the deploy: newly generated free dives for these 9 supplements show the library size (~150) as "PubMed studies analysed".
 
-**Uncommitted on the branch:** `lib/rag.js` (retrieval), `scripts/eval-rag.js` + `scripts/eval/rag-cases.json` (selection suite, 3 cases), `scripts/ingest-pubmed.js` (withdrawn/retracted handling, NCBI retries with backoff), `scripts/evidence-terms.js` (retraction filter, filter grouping).
+**Changes during the pilot (2026-12-01)** — each found by the eval, each a deviation from the design above:
+
+- **Off-target studies.** About a quarter of every topic-search pool only mentioned the supplement in passing (a magnesium insomnia trial "compared with melatonin", ADHD supplement reviews, a β-carotene study under iron). The variety step actively favoured them because they are unlike the real studies. New `isOnTarget` check (`scripts/evidence-terms.js`): the substance or a synonym (`ON_TARGET_SYNONYMS`, check-only, research-base counts unchanged) must be in the title or appear at least twice in the abstract. The ingest applies it; `--prune-off-target` cleaned stored rows (479 rows affected: 437 deleted, 42 lost one tag; full backup in `backups/prune-off-target-2026-11-30T23-33-56-857Z.json`, gitignored, restorable by upserting it).
+- **No intake filter.** The topic searches' "supplement*/intake/ingestion" filter excluded trials worded as drug administration, including Ferracioli-Oda 2013, the main melatonin sleep-onset meta-analysis. Removed; `isOnTarget` does that job more precisely.
+- **Variety only for the open call (changes 4.4).** For a focused question the relevant studies are similar to each other, so MMR replaced them with unrelated ones (an exercise meta-analysis for "does melatonin help you fall asleep faster?"). Questions now use plain relevance ranking. The open call keeps MMR, but only among candidates within 0.10 of the best rank, filling any shortfall by ranking.
+- **Refusals stay refusals.** With 8 snippets the model sometimes refused and then answered a different question ("doses from 0.1 mg to 50 mg/kg", an animal dose). Prompt rule added: when the snippets don't answer, the summary is the refusal plus at most one sentence on what the studies cover, without numbers.
+- **HTML entities.** The parser stored and showed titles like `&#x3b2;-Alanine`; it now decodes entities (stored rows get decoded text on the next `--refresh`).
+- **Unknown CLI flags** used to fall through to a full ingest of all 100 supplements; the ingest now exits with an error.
 
 ## 7. Risks
 

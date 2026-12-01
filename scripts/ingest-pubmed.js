@@ -9,6 +9,7 @@
  *   node scripts/ingest-pubmed.js --refresh                     # re-fetch every stored study: full abstract,
  *                                                               # study_type, populations; re-embed changed text
  *   node scripts/ingest-pubmed.js --refresh --prune-retracted   # also delete stored withdrawn/retracted studies
+ *   node scripts/ingest-pubmed.js --prune-off-target [--dry-run] # untag studies that only mention a supplement in passing
  *   (--reclassify is an alias of --refresh)
  *
  * Each supplement gets several topic searches (main term + DEFAULT_TOPICS + SUPPLEMENT_TOPIC_EXTRAS
@@ -20,9 +21,10 @@ import { config } from 'dotenv';
 config({ path: '.env.local' });
 import { createClient } from '@supabase/supabase-js';
 import OpenAI from 'openai';
+import { mkdirSync, writeFileSync } from 'fs';
 import {
   SUBSTANCE_TERMS, SUPPLEMENTATION_FILTER, PUBTYPE_FILTERS,
-  DEFAULT_TOPICS, SUPPLEMENT_TOPIC_EXTRAS, INTAKE_FILTER, CORPUS_FILTER, STRONG_DESIGNS,
+  DEFAULT_TOPICS, SUPPLEMENT_TOPIC_EXTRAS, CORPUS_FILTER, STRONG_DESIGNS, isOnTarget,
 } from './evidence-terms.js';
 
 const SUPABASE_URL = process.env.SUPABASE_URL;
@@ -282,8 +284,15 @@ function classifyPopulations(meshTerms, title, studyType) {
   return tags;
 }
 
+// Also decodes XML entities: titles used to be stored and shown as "&#x3b2;-Alanine".
 function stripXmlTags(str) {
-  return str.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+  return str
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&#x([0-9a-f]+);/gi, (_, h) => String.fromCodePoint(parseInt(h, 16)))
+    .replace(/&#(\d+);/g, (_, d) => String.fromCodePoint(Number(d)))
+    .replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&amp;/g, '&')
+    .replace(/\s+/g, ' ')
+    .trim();
 }
 
 // Every PubMed record carries at least "Journal Article", so PublicationType alone can't be the
@@ -432,7 +441,7 @@ function searchesFor(slug) {
   const topics = [['primary', `(${primary})`]];
   if (substance) {
     for (const [topic, q] of Object.entries({ ...DEFAULT_TOPICS, ...(SUPPLEMENT_TOPIC_EXTRAS[slug] || {}) })) {
-      topics.push([topic, `(${substance}) AND ${INTAKE_FILTER} AND (${q})`]);
+      topics.push([topic, `(${substance}) AND (${q})`]);
     }
   }
   return topics.flatMap(([topic, q]) => [
@@ -460,9 +469,10 @@ async function ingestSupplement(slug) {
   const topicSummary = Object.entries(perTopic).map(([t, n]) => `${t} ${n}`).join(', ');
   process.stdout.write(`${slug}: ${found.size} unique PMIDs (${topicSummary}). Fetching...`);
 
-  const articles = await fetchAllAbstracts([...found.keys()]);
+  const fetched = await fetchAllAbstracts([...found.keys()]);
+  const articles = fetched.filter(a => isOnTarget(slug, a));
   const tagged = articles.filter(a => a.populations.length).length;
-  process.stdout.write(` ${articles.length} abstracts, ${tagged} population-tagged.`);
+  process.stdout.write(` ${fetched.length} abstracts, ${fetched.length - articles.length} off-target dropped, ${tagged} population-tagged.`);
 
   const evidence = await updateEvidenceCounts(slug);
   if (evidence) process.stdout.write(` Research base: ${evidence.meta_analyses} MA/SR, ${evidence.rcts} RCTs.`);
@@ -525,12 +535,79 @@ async function refreshStored(slug) {
   console.log(`  ${typeChanges} study_type changes; population tags: ${JSON.stringify(popCounts)}`);
 }
 
+// ── Off-target prune ──────────────────────────────────────────────────────────
+
+// Removes a supplement's tag from stored studies that fail isOnTarget for it (substance neither
+// in the title nor mentioned twice in the abstract). A study left with no supplement is deleted.
+async function pruneOffTarget(slug) {
+  const stored = [];
+  for (let from = 0; ; from += 1000) {
+    let q = supabase.from('studies').select('pmid, title, abstract, supplements');
+    if (slug) q = q.contains('supplements', [slug]);
+    const { data, error } = await q.order('pmid').range(from, from + 999);
+    if (error) throw error;
+    stored.push(...data);
+    if (data.length < 1000) break;
+  }
+
+  const perSlug = {};
+  const updates = [], deletes = [];
+  for (const r of stored) {
+    const tags = r.supplements || [];
+    const keep = tags.filter(s => (slug && s !== slug) || isOnTarget(s, r));
+    if (keep.length === tags.length) continue;
+    for (const s of tags) if (!keep.includes(s)) perSlug[s] = (perSlug[s] || 0) + 1;
+    if (keep.length) updates.push({ pmid: r.pmid, supplements: keep });
+    else deletes.push(r.pmid);
+  }
+  console.log(`Checked ${stored.length} studies${dryRun ? ' [DRY RUN]' : ''}: ${updates.length} lose a tag, ${deletes.length} have no supplement left (deleted)`);
+  console.log('  untagged per supplement:', JSON.stringify(Object.fromEntries(Object.entries(perSlug).sort((a, b) => b[1] - a[1]))));
+  if (dryRun) return;
+
+  // Full copies of every affected row (embedding included) so the prune can be reversed by
+  // upserting the file back into `studies`.
+  const affected = [...updates.map(u => u.pmid), ...deletes];
+  const backup = [];
+  for (let i = 0; i < affected.length; i += 100) {
+    const { data, error } = await supabase.from('studies').select('*').in('pmid', affected.slice(i, i + 100));
+    if (error) throw error;
+    backup.push(...data);
+  }
+  mkdirSync('backups', { recursive: true });
+  const file = `backups/prune-off-target-${new Date().toISOString().replace(/[:.]/g, '-')}.json`;
+  writeFileSync(file, JSON.stringify(backup));
+  console.log(`  backup of ${backup.length} rows: ${file}`);
+
+  for (const u of updates) {
+    const { error } = await supabase.from('studies').update({ supplements: u.supplements }).eq('pmid', u.pmid);
+    if (error) throw error;
+  }
+  for (let i = 0; i < deletes.length; i += 200) {
+    const { error } = await supabase.from('studies').delete().in('pmid', deletes.slice(i, i + 200));
+    if (error) throw error;
+  }
+  console.log('  → applied');
+}
+
 // ── Main ──────────────────────────────────────────────────────────────────────
 
 const args = process.argv.slice(2);
+const KNOWN_FLAGS = ['--dry-run', '--slug', '--refresh', '--reclassify', '--prune-retracted', '--prune-off-target'];
+const unknown = args.filter(a => a.startsWith('--') && !KNOWN_FLAGS.includes(a));
+if (unknown.length) {
+  // An unknown flag used to fall through to a full ingest of every supplement
+  console.error(`Unknown option(s): ${unknown.join(', ')}. Known: ${KNOWN_FLAGS.join(', ')}`);
+  process.exit(1);
+}
 const dryRun = args.includes('--dry-run');
 const pruneRetracted = args.includes('--prune-retracted');
 const slugArg = args.includes('--slug') ? args[args.indexOf('--slug') + 1] : null;
+
+if (args.includes('--prune-off-target')) {
+  await pruneOffTarget(slugArg);
+  console.log('\nDone.');
+  process.exit(0);
+}
 
 if (args.includes('--refresh') || args.includes('--reclassify')) {
   await refreshStored(slugArg);
