@@ -1,6 +1,6 @@
 # Spec: Study selection for deep dives and Ask the evidence
 
-**Status:** In progress. Steps 1–5 done (2026-12-01); next is step 6, the PR. See [6. Rollout](#6-rollout).
+**Status:** Deployed 2026-12-01 (PR #41). Full ingest in batches: 59 of 100 supplements done, 41 to go; then expire the free-page cache, prewarm, full eval. See [6. Rollout](#6-rollout).
 **Date:** 2026-11-29
 **Touches:** `scripts/ingest-pubmed.js`, `scripts/evidence-terms.js`, `scripts/supabase-schema.sql`, `lib/rag.js`, `server.js` (cache versions), `scripts/eval-rag.js`, `scripts/eval/rag-cases.json`
 
@@ -216,9 +216,16 @@ Progress as of 2026-11-29. Work is on branch `study-selection`; nothing is pushe
 | 3b | Retrieval changes (`lib/rag.js`) | ✅ Committed (`2576d8d`), then revised in step 4 (see "Changes during the pilot" below) |
 | 4 | Pilot ingest + corpus cleanup | ✅ Done 2026-12-01: 9 pilot supplements, plus valerian-root, passionflower, niacin and magnesium-l-threonate (their pools were mostly passing mentions, see below). **Eval passes every gate:** coverage 97% (baseline 95%), answered 100% (90%), refusals 100%, injection 100%, cited sentences 76.2% (63.6%), grounded 93.9% (97.4%), recall@5 97.5% (100%), off-population citations 0%. Report `rag-eval-2026-11-30T23-41-26-096Z.json` |
 | 5 | Server-side stat fix + web client | ✅ Done 2026-12-01. API: `stats` now describes the cited studies (`studies_analyzed` = 5 free / 8–9 premium, with their types and years), so every client build shows a true "N PubMed studies analysed"; new `library` (free) and `library_size` (premium) carry the stored pool. Web: excluded-studies note on both pages, labelled population finding, "Selected from N PubMed studies in our library", en + sv strings (`src/utils/populationNote.ts` formats the counts) |
-| 6 | PR → CI eval → merge → deploy | ⏭ **Next.** Backend (Railway) and web (Vercel) deploy together. CI (`.github/workflows/rag-eval.yml`) runs the full eval on PRs touching `lib/rag.js`, ingest or eval files. Deploying bumps the cache versions (free retrieval 3, premium 4), so dives regenerate as they are opened; prewarm free dives with `scripts/prewarm-encyclopedia.js`. Pre-existing, not from this branch: `format:check` already fails on `DeepDivePage.tsx`, `PremiumDeepDivePage.tsx` and others, and `npm run lint` only covers .js/.jsx |
-| 7 | Full ingest (remaining ~91 supplements) + full eval | To do, **after** the deploy, so the new retrieval handles the big pools from the start |
+| 6 | PR → CI eval → merge → deploy | ✅ PR #41 merged (`fa721bf`), CI eval passed. The Railway deploy had been failing since at least 2026-11-28 ("Invalid RAILWAY_TOKEN"); the token was replaced in GitHub settings and the deploy re-run. Production verified serving retrieval 3 (iron: 5 studies analysed, library 186, 38 pregnancy + 26 children studies left out). Note: `! gh secret set` cannot prompt in Claude Code and sets an empty secret; use the GitHub web UI |
+| 7 | Full ingest (remaining supplements) + full eval | ⏭ **In progress, in batches.** Batch 1 (2026-12-01): 46 supplements, retrieval eval passes (recall@5 100%, off-population 0%, topics spanned 2.72, median pool 43, 98 supplements with ≥3 studies). **Remaining 41:** `npm run ingest:pubmed -- --slug glucosamine,chondroitin,hyaluronic-acid,biotin,milk-thistle,elderberry,tongkat-ali,maca-root,vitamin-a,vitamin-e,astaxanthin,iodine,chromium,saw-palmetto,lutein-zeaxanthin,whey-protein,l-arginine,yohimbine,kava,holy-basil,l-tyrosine,pqq,nadh,cla,colostrum,forskolin,shilajit,vitamin-k2,multivitamin,calcium,potassium,vitamin-b6,thiamine,riboflavin,pantothenic-acid,copper,manganese,boron,beta-glucan,dhea,ubiquinol`. Then: expire free-page cache rows (`supplement_deep_dives`) written before the last batch, run `node scripts/prewarm-encyclopedia.js` (now covers all 100 slugs), full eval |
 | 8 | Mobile client (note, population label) | To do, next app release. The app has no over-the-air updates, which is why the stat fix in step 5 is server-side |
+
+**Next session (written 2026-12-01)**
+1. Commit the two local changes on a new branch and open a small follow-up PR: this tracker update, and `scripts/prewarm-encyclopedia.js` (now covers all 100 slugs from `SLUG_TO_NAME` and reads the API's `cached` flag instead of timing). `study-selection` is already merged, so use a fresh branch from `main`.
+2. Ingest the remaining 41 supplements in batches of 10–15 (list and command in step 7; pass a comma-separated subset to `--slug`). After each batch: `npm run eval:rag:retrieval`.
+3. After the last batch: expire the free-page cache rows written before it, prewarm all 100 pages, then run the full `npm run eval:rag`.
+4. Review the excluded-studies note, the population label and the library line on the live site (iron, folate, myo-inositol and omega-3 show them best), and adjust the wording or styling if needed.
+5. Optional: add `NCBI_API_KEY` to `.env.local` for about 3× faster ingests.
 
 **Why the pilot ingest is safe before the deploy (dry run, 2026-11-29).** Production still runs the old retrieval (top 5 by similarity, no population filter), but the bigger pools are proportionally *less* pregnancy-heavy than today's, because the performance/safety/dosing searches dilute them:
 

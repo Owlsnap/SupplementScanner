@@ -1,119 +1,16 @@
-// Pre-warms all 70 encyclopedia deep dives on Railway before launch.
-// Run: node scripts/prewarm-encyclopedia.js
-// Requires Node 18+ (uses native fetch).
+// Pre-warms every encyclopedia deep dive (the free PubMed-grounded pages) on Railway, so the first
+// visitor doesn't wait for generation. Run after a deploy that bumps FREE_DIVE_RETRIEVAL, or after
+// an ingest (expire the cached rows first; cached pages are kept for 30 days).
+// Run: node scripts/prewarm-encyclopedia.js   (API_URL overrides the Railway URL)
+
+import { SLUG_TO_NAME } from '../lib/rag.js';
 
 const BASE_URL =
   process.env.API_URL ||
   'https://supplementscanner-production.up.railway.app';
 
-const SLUGS = [
-  // Performance
-  'creatine-monohydrate',
-  'caffeine',
-  'beta-alanine',
-  'citrulline-malate',
-  'betaine-anhydrous',
-  'hmb',
-  'sodium-bicarbonate',
-  'taurine',
-  'bcaas',
-  'eaas',
-  'electrolytes',
-  'beetroot-extract',
-  'l-carnitine',
-  // Sleep
-  'magnesium-glycinate',
-  'melatonin',
-  'l-theanine',
-  'ashwagandha',
-  'glycine',
-  '5-htp',
-  'valerian-root',
-  'gaba',
-  'myo-inositol',
-  // Nootropics
-  'lions-mane',
-  'bacopa-monnieri',
-  'alpha-gpc',
-  'rhodiola-rosea',
-  'panax-ginseng',
-  'phosphatidylserine',
-  'alcar',
-  'citicoline',
-  'ginkgo-biloba',
-  'magnesium-l-threonate',
-  'mucuna-pruriens',
-  // Recovery
-  'tart-cherry',
-  'omega-3',
-  'collagen-peptides',
-  'curcumin',
-  'glutamine',
-  'msm',
-  'glucosamine',
-  'chondroitin',
-  'hyaluronic-acid',
-  // Health
-  'vitamin-d3-k2',
-  'zinc-bisglycinate',
-  'magnesium-malate',
-  'probiotics',
-  'vitamin-c',
-  'berberine',
-  'coq10',
-  'nac',
-  'spirulina',
-  'nmn',
-  'quercetin',
-  'vitamin-b12',
-  'resveratrol',
-  'selenium',
-  'iron',
-  'folate',
-  'biotin',
-  'milk-thistle',
-  'elderberry',
-  'tongkat-ali',
-  'maca-root',
-  'vitamin-a',
-  'vitamin-e',
-  'astaxanthin',
-  'iodine',
-  'chromium',
-  'saw-palmetto',
-  'lutein-zeaxanthin',
-  // 100-supplement expansion
-  'whey-protein',
-  'l-arginine',
-  'yohimbine',
-  'kava',
-  'passionflower',
-  'holy-basil',
-  'l-tyrosine',
-  'pqq',
-  'nadh',
-  'cla',
-  'colostrum',
-  'forskolin',
-  'shilajit',
-  'vitamin-d3',
-  'vitamin-k2',
-  'multivitamin',
-  'calcium',
-  'potassium',
-  'vitamin-b6',
-  'niacin',
-  'thiamine',
-  'riboflavin',
-  'pantothenic-acid',
-  'copper',
-  'manganese',
-  'boron',
-  'fish-oil',
-  'beta-glucan',
-  'dhea',
-  'ubiquinol',
-];
+// Every supplement the encyclopedia knows (was a hardcoded list of 70)
+const SLUGS = Object.keys(SLUG_TO_NAME);
 
 const DELAY_MS = 1500; // be kind to Railway — 1.5s between requests
 
@@ -149,7 +46,7 @@ async function prewarm() {
 
       const data = await res.json();
       const elapsed = Date.now() - start;
-      const fromCache = elapsed < 800; // generated calls take several seconds
+      const fromCache = data.cached === true;
 
       if (fromCache) {
         console.log(`  CACHE ${label} (${elapsed}ms)`);
